@@ -47943,8 +47943,9 @@ var checkpointFailureMessages = {
   restore_failed: "The saved molecular scene could not be restored."
 };
 var LiveProjectCheckpointError = class extends Error {
-  constructor(reason) {
-    super(checkpointFailureMessages[reason]);
+  constructor(reason, message = checkpointFailureMessages[reason], repairDetail) {
+    super(message);
+    this.repair = repairDetail;
     this.reason = reason;
     this.name = "LiveProjectCheckpointError";
   }
@@ -52514,9 +52515,9 @@ var StructureWorkspaceSourceBindingStore = class {
     }
     try {
       await assertWorkspaceSourceBindingCurrent(binding);
-    } catch {
+    } catch (error) {
       extra?.signal?.throwIfAborted();
-      throw new StructureWorkspaceRecoveryError("source_changed");
+      throw dshRecoveryReadFailure(error, "source_changed");
     }
     if (this.bindings.get(sessionId3) !== binding) {
       throw new StructureWorkspaceRecoveryError("permission_denied");
@@ -52601,17 +52602,17 @@ async function assertWorkspaceSourceBindingCurrent(binding) {
       binding.authority.capture,
       binding.sourcePath,
       binding.sourceIdentity
-    ).catch(() => {
+    ).catch((cause) => {
       throw new Error(
-        "The workspace source or root changed before publication."
+        "The workspace source or root changed before publication.", { cause }
       );
     });
   }
   const [currentRootPath, currentSourcePath] = await Promise.all([
     realpath5(binding.rootPath),
     realpath5(binding.sourcePath)
-  ]).catch(() => {
-    throw new Error("The workspace source or root is no longer available.");
+  ]).catch((cause) => {
+    throw new Error("The workspace source or root is no longer available.", { cause });
   });
   if (!sameWorkspaceCanonicalPath(currentRootPath, binding.rootPath) || !sameWorkspaceCanonicalPath(currentSourcePath, binding.sourcePath) || !isWorkspacePathWithin(currentRootPath, currentSourcePath)) {
     throw new Error("The workspace source or root changed before publication.");
@@ -76594,7 +76595,7 @@ function registerStructureLiveProjectCheckpointTools({
               extra
             );
             if (!resolution.restorable) {
-              throw new LiveProjectCheckpointError("source_changed");
+              throw dshRecoveryRepairError(resolution.repairPlan[0]);
             }
             extra.signal.throwIfAborted();
             assertPresentation(parsed);
@@ -76723,6 +76724,23 @@ async function checkpointStorage(operation) {
     throw new LiveProjectCheckpointError("storage_failure");
   }
 }
+function dshRecoveryRepairError(detail) {
+  const { code, dependencyId, label } = detail;
+  const reason = code === "changed" ? "source_changed"
+    : code === "escape" ? "permission_denied" : "restore_failed";
+  const message = detail.message === dshCifHeaderLimit ? label + ": " + dshCifHeaderLimit
+    : repair(code, dependencyId, label).message;
+  return new LiveProjectCheckpointError(reason, message, { code, dependencyId, label });
+}
+function dshRecoveryReadFailure(error, fallback = "restore_failed") {
+  if (error instanceof LiveProjectCheckpointError || error instanceof StructureWorkspaceRecoveryError) return error;
+  const code = error?.cause?.code ?? error?.code;
+  if (code === "EACCES" || code === "EPERM") return new LiveProjectCheckpointError("permission_denied");
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return new LiveProjectCheckpointError("restore_failed", "A workspace file required by the saved scene is missing.");
+  }
+  return new LiveProjectCheckpointError(fallback);
+}
 function liveProjectCheckpointFailureResult(error51) {
   const failure = error51 instanceof LiveProjectCheckpointError ? error51 : new LiveProjectCheckpointError(
     error51 instanceof StructureWorkspaceRecoveryError ? error51.reason : error51 instanceof StructureViewerRendererOwnershipError ? error51.code === "renderer_replaced" ? "renderer_replaced" : error51.code === "renderer_recovery_mismatch" ? "invalid_checkpoint" : "permission_denied" : "checkpoint_failed"
@@ -76732,6 +76750,7 @@ function liveProjectCheckpointFailureResult(error51) {
     structuredContent: {
       available: false,
       message: failure.message,
+      ...(failure.repair ? { repair: failure.repair } : {}),
       reason: failure.reason
     }
   };
@@ -81550,17 +81569,17 @@ var StructureProjectManifestBroker = class {
   async describeRecoveryContext(input, binding, extra) {
     try {
       return await this.describeContext(input, binding, extra, true);
-    } catch {
+    } catch (error) {
       extra?.signal?.throwIfAborted();
-      throw new StructureWorkspaceRecoveryError("source_changed");
+      throw dshRecoveryReadFailure(error);
     }
   }
   async resolveRecoveryManifest(binding, manifest, extra) {
     try {
       return await this.resolveManifest(binding, manifest, extra);
-    } catch {
+    } catch (error) {
       extra?.signal?.throwIfAborted();
-      throw new StructureWorkspaceRecoveryError("source_changed");
+      throw dshRecoveryReadFailure(error);
     }
   }
   async describeContext(input, binding, extra, includeRecovered = false) {
@@ -81994,7 +82013,9 @@ async function tryDescribeManifestFile(binding, dependencyId, descriptor, repair
       return void 0;
     }
     identity = await readWorkspaceFileIdentity(canonical);
-  } catch {
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error?.code === "EACCES" || error?.code === "EPERM") throw new StructureWorkspaceRecoveryError("permission_denied");
     repairs.push(repair("missing", dependencyId, descriptor.relativePath));
     return void 0;
   }
@@ -82422,6 +82443,16 @@ async function readBoundedCompressedStructureHeader(handle, compressedHeader, si
   }
   return output.subarray(0, byteLength);
 }
+const dshCifHeaderLimit = "No CIF data block was found within the 64 KiB signature window.";
+function dshHasCifBlock(headerText, byteLength) {
+  for (const rawLine of headerText.split(/\r\n?|\n/u)) {
+    const line = rawLine.replace(/^[ \t]+/u, "");
+    if (line === "" || line.startsWith("#")) continue;
+    return /^data_[!-~]+(?:[ \t]|$)/iu.test(line);
+  }
+  if (byteLength === PROJECT_DEPENDENCY_SIGNATURE_BYTES) throw new Error(dshCifHeaderLimit);
+  return false;
+}
 function assertDependencyFormat(binaryDensityServerCif, dependency, header) {
   const fileName = dependency.relativePath;
   if (dependency.kind === "background-image") {
@@ -82458,7 +82489,7 @@ function assertDependencyFormat(binaryDensityServerCif, dependency, header) {
         );
       case "cif":
       case "mmcif":
-        return /^\s*data_/iu.test(prefix);
+        return dshHasCifBlock(headerText, header.byteLength);
       case "dscif":
         return path20.extname(fileName).toLowerCase() === ".bcif" ? binaryDensityServerCif : /^\s*data_/iu.test(prefix) && headerText.includes("_volume_data_3d_info.") && headerText.includes("_volume_data_3d.values");
       case "mol":
@@ -118295,14 +118326,7 @@ function createStructureViewerServer({
               extra
             );
             if (!resolution.restorable) {
-              return {
-                content: [],
-                structuredContent: {
-                  available: false,
-                  reason: "source_changed",
-                  message: "The saved live scene no longer matches the active workspace source."
-                }
-              };
+              return liveProjectCheckpointFailureResult(dshRecoveryRepairError(resolution.repairPlan[0]));
             }
             const serializedManifest = serializeStructureProjectManifest(
               resolution.manifest

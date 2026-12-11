@@ -1,1 +1,2 @@
 vendor/structure-viewer/examples/*.pdb -text
+vendor/structure-viewer/dist/server.mjs text eol=lf

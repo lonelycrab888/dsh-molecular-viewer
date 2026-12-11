@@ -102,6 +102,134 @@ for (const [name, assertOptions] of [
   )
 }
 
+// Apply the DSH recovery changes when updating or rebuilding the pinned runtime.
+server = replaceOnce(
+  server,
+  'function assertDependencyFormat(binaryDensityServerCif, dependency, header) {',
+  String.raw`const dshCifHeaderLimit = "No CIF data block was found within the 64 KiB signature window.";
+function dshHasCifBlock(headerText, byteLength) {
+  for (const rawLine of headerText.split(/\r\n?|\n/u)) {
+    const line = rawLine.replace(/^[ \t]+/u, "");
+    if (line === "" || line.startsWith("#")) continue;
+    return /^data_[!-~]+(?:[ \t]|$)/iu.test(line);
+  }
+  if (byteLength === PROJECT_DEPENDENCY_SIGNATURE_BYTES) throw new Error(dshCifHeaderLimit);
+  return false;
+}
+function assertDependencyFormat(binaryDensityServerCif, dependency, header) {`,
+)
+server = replaceOnce(
+  server,
+  String.raw`case "mmcif":
+        return /^\s*data_/iu.test(prefix);`,
+  `case "mmcif":
+        return dshHasCifBlock(headerText, header.byteLength);`,
+)
+server = replaceOnce(
+  server,
+  `constructor(reason) {
+    super(checkpointFailureMessages[reason]);`,
+  `constructor(reason, message = checkpointFailureMessages[reason], repairDetail) {
+    super(message);
+    this.repair = repairDetail;`,
+)
+server = replaceOnce(
+  server,
+  'function liveProjectCheckpointFailureResult(error51) {',
+  `function dshRecoveryRepairError(detail) {
+  const { code, dependencyId, label } = detail;
+  const reason = code === "changed" ? "source_changed"
+    : code === "escape" ? "permission_denied" : "restore_failed";
+  const message = detail.message === dshCifHeaderLimit ? label + ": " + dshCifHeaderLimit
+    : repair(code, dependencyId, label).message;
+  return new LiveProjectCheckpointError(reason, message, { code, dependencyId, label });
+}
+function dshRecoveryReadFailure(error, fallback = "restore_failed") {
+  if (error instanceof LiveProjectCheckpointError || error instanceof StructureWorkspaceRecoveryError) return error;
+  const code = error?.cause?.code ?? error?.code;
+  if (code === "EACCES" || code === "EPERM") return new LiveProjectCheckpointError("permission_denied");
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return new LiveProjectCheckpointError("restore_failed", "A workspace file required by the saved scene is missing.");
+  }
+  return new LiveProjectCheckpointError(fallback);
+}
+function liveProjectCheckpointFailureResult(error51) {`,
+)
+server = replaceOnce(
+  server,
+  '      message: failure.message,\n      reason: failure.reason',
+  '      message: failure.message,\n      ...(failure.repair ? { repair: failure.repair } : {}),\n      reason: failure.reason',
+)
+server = replaceOnce(
+  server,
+  `if (!resolution.restorable) {
+              throw new LiveProjectCheckpointError("source_changed");
+            }`,
+  `if (!resolution.restorable) {
+              throw dshRecoveryRepairError(resolution.repairPlan[0]);
+            }`,
+)
+server = replaceOnce(
+  server,
+  `if (!resolution.restorable) {
+              return {
+                content: [],
+                structuredContent: {
+                  available: false,
+                  reason: "source_changed",
+                  message: "The saved live scene no longer matches the active workspace source."
+                }
+              };
+            }`,
+  `if (!resolution.restorable) {
+              return liveProjectCheckpointFailureResult(dshRecoveryRepairError(resolution.repairPlan[0]));
+            }`,
+)
+for (const [operation, fallback] of [
+  ['await assertWorkspaceSourceBindingCurrent(binding);', ', "source_changed"'],
+  ['return await this.describeContext(input, binding, extra, true);', ''],
+  ['return await this.resolveManifest(binding, manifest, extra);', ''],
+]) {
+  server = replaceOnce(
+    server,
+    `${operation}
+    } catch {
+      extra?.signal?.throwIfAborted();
+      throw new StructureWorkspaceRecoveryError("source_changed");`,
+    `${operation}
+    } catch (error) {
+      extra?.signal?.throwIfAborted();
+      throw dshRecoveryReadFailure(error${fallback});`,
+  )
+}
+server = replaceOnce(
+  server,
+  `]).catch(() => {
+    throw new Error("The workspace source or root is no longer available.");`,
+  `]).catch((cause) => {
+    throw new Error("The workspace source or root is no longer available.", { cause });`,
+)
+server = replaceOnce(
+  server,
+  `).catch(() => {
+      throw new Error(
+        "The workspace source or root changed before publication."
+      );`,
+  `).catch((cause) => {
+      throw new Error(
+        "The workspace source or root changed before publication.", { cause }
+      );`,
+)
+server = replaceOnce(
+  server,
+  `} catch {
+    repairs.push(repair("missing", dependencyId, descriptor.relativePath));`,
+  `} catch (error) {
+    signal?.throwIfAborted();
+    if (error?.code === "EACCES" || error?.code === "EPERM") throw new StructureWorkspaceRecoveryError("permission_denied");
+    repairs.push(repair("missing", dependencyId, descriptor.relativePath));`,
+)
+
 const bundlePath = new URL('views/viewer.bundle', runtime)
 const bundle = await readFile(bundlePath)
 const appOffset = 4 + bundle.readUInt32BE(0)
@@ -121,6 +249,15 @@ app = replaceOnce(
   'i=[`data_structure_viewer_export`,...r.includes(',
   `i=[\`data_structure_viewer_export\`,\`# Generated by ${producer}\`,\`# Upstream runtime: ${upstream}\`,...r.includes(`,
 )
+
+// The durable-load response passes through two schemas before the recovery UI renders the error.
+for (const schema of ['l4n=id([', 'e1n=od(`available`,[']) {
+  const original = schema + 'I({available:L(!1),reason:Q_})'
+  app = replaceOnce(app, original, schema + 'I({available:L(!1),reason:Q_,message:P().optional()})')
+}
+app = replaceOnce(app, 'constructor(e){super(Lfe[e])', 'constructor(e,t){super(t??Lfe[e])')
+app = replaceOnce(app, 'throw new $_(e.data.reason)}o=e.data.checkpoint', 'throw new $_(e.data.reason,e.data.message)}o=e.data.checkpoint')
+app = replaceOnce(app, 'if(!l.available)throw Error(l.message);if(!l.restorable)', 'if(!l.available)throw new $_(Q_.safeParse(c?.reason).data??`restore_failed`,l.message);if(!l.restorable)')
 
 if (server !== originalServer) await writeFile(serverPath, server)
 if (app !== originalApp) {

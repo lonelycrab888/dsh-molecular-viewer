@@ -25,7 +25,7 @@
 
 同一 DSH 对话和工作区内，跨轮打开同一份未改动的结构会复用工作台 ID。发送重试请求时沿用同一个 `openIntentId` UUID。要显式新建独立工作台，传入 `reopen: true` 和新的 `openIntentId`。重试这次新建时仍使用该 UUID。
 
-`open` 返回后，工作台卡片立即进入对话，`run_code` 中的调用也是如此。打开结果会分别报告会话创建和渲染就绪。如果 `viewerReady` 为 `false`，用返回的 `viewerId` 调用 `wait`。若工作台仍在等待显示，在 DSH 中展开同一个卡片或侧栏，再用原 ID 继续。画布就绪前，场景操作会直接返回状态码，不会加入渲染器的命令队列。`status` 可查询 `surfaceState`、`mountState` 和 `renderState`。
+`open` 返回后，工作台卡片立即进入对话，`run_code` 中的调用也是如此。打开结果会分别报告会话创建和渲染就绪。如果 `viewerReady` 为 `false`，用返回的 `viewerId` 调用 `wait`。卡片和侧栏之间迁移时，就绪状态跟踪当前场景所属的渲染器。若工作台仍在等待显示，在 DSH 中展开同一个卡片或侧栏，再用原 ID 继续。画布就绪前，场景操作会直接返回状态码，不会加入渲染器的命令队列。`status` 可查询 `surfaceState`、`mountState` 和 `renderState`。
 
 例如，`{"action":"run","operation":"structure.get_state"}` 读取当前场景。也可把 `structure.get_state` 直接填入 `action`，或只传 `operation`。打开结构之前即可调用 `operations`、`help` 和 `guide`。残基 SASA 的第一个选区应包含完整分子遮挡环境，第二个选区只指定需要输出的残基。
 
@@ -47,27 +47,29 @@
 
 工作台操作以当前 DSH 工作区为文件范围。要打开下载目录等工作区外的本地结构，点击输入区旁的 **导入结构文件**，可一次选择多个文件。插件把选中的文件复制到工作区并显示相对路径，可用于 `open` 和 `structure.add_structure`。每个文件上限为 40 MiB。按 PDB ID、HTTPS URL 或内联文本打开时，需要可写工作区，导入副本存入 `.dsh-molecular-sources/` 供会话恢复。已有本地结构可在只读会话中查看。文件原件保持原有内容，分析、渲染和导出产生独立文件。导出的来源记录会注明 DSH Molecular Viewer 及其所用的 OpenAI Codex Molecular Structure Viewer 0.1.96 运行时，坐标文件也带有相应标注。
 
-正常编辑时，工作台会保存本地恢复状态。再次打开原卡片时会检查源文件和依赖是否仍然有效。需要长期保存或移交场景时可显式保存结构项目。视频编码和较大的结构取决于浏览器与本机硬件。
+正常编辑时，工作台会保存本地恢复状态。再次打开原卡片时会检查源文件和依赖是否仍然有效。CIF 和 mmCIF 文件可以包含前导注释，包括 AlphaFold 3 输出的使用条款。切回原对话后，工作台会恢复已保存的场景。恢复提示会区分依赖缺失、内容变化和格式不支持，智能体可用 `molecular_workbench` 的 `status` 查看原因。需要长期保存或移交场景时可显式保存结构项目。视频编码和较大的结构取决于浏览器与本机硬件。
 
 ## 安装
 
-插件 **v0.2.4** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
+插件 **v0.2.5** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
 
-将以下命令中的 `/path/to/` 替换为 v0.2.4 安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装。
+将以下命令中的 `/path/to/` 替换为 v0.2.5 安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装。
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.4.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.5.tgz
 ```
 
 安装后重新启动 Desktop。Web 界面使用独立配置，可运行以下命令。
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.4.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.5.tgz
 ```
 
-安装后可在对话中打开 `gfp-1ema` 示例，等待三维结构渲染。点击 **Open viewer** 移到侧栏，再用 **Return to chat** 确认场景能在对话中恢复。在可写工作区中，可用 **导入结构文件** 验证本地文件上传。
+安装后可打开 `gfp-1ema`，等到 `viewerReady: true` 后在同一工作台执行 `structure.list_structures`。点击 **Open viewer** 移到侧栏，再用 **Return to chat** 返回并重新执行该命令。验证恢复时，可先更改一个 AlphaFold CIF 的显示样式，切到另一对话，再返回原卡片检查样式是否保留。在可写工作区中，可用 **导入结构文件** 验证本地文件上传。
 
-## 许可证
+## 开发与许可证
+
+依次执行 `npm ci`、`npm run check` 和 `npm run build` 构建宿主与客户端。执行 `npm test` 可运行渲染器和场景恢复的回归测试。
 
 OpenAI 提供的运行时遵循随包附带的 [MIT 许可证](vendor/structure-viewer/LICENSE)。
 [补充许可声明](vendor/structure-viewer/licenses/README.md) 提供 Mediabunny 1.44.2 的源码获取方式和 react-remove-scroll-bar 的完整 MIT 声明。

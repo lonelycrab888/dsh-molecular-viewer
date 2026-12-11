@@ -148,7 +148,7 @@ function ResidueDistance({ sessionId, viewerId, lastDistance }) {
   </div>
 }
 
-function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview }) {
+function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, attachedHost }) {
   const [live, setLive] = useState(null)
   const [selection, setSelection] = useState(null)
   const [question, setQuestion] = useState(label.question)
@@ -160,7 +160,16 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview }) 
     async function check() {
       let interval = 850
       try {
+        const host = attachedHost.current
         const status = await workbenchApi(sessionId, viewerId, 'status', {}, abort.signal)
+        // A disconnected iframe can stop issuing RPCs. The toolbar still polls
+        // and can restore the visible card if the new host has no surface.
+        if (!abort.signal.aborted && host && attachedHost.current === host && status.hostId !== host &&
+            status.surfaceState === 'awaiting-surface' && document.visibilityState === 'visible') {
+          attachedHost.current = null
+          retry()
+          return
+        }
         if (!abort.signal.aborted) setLive(status)
         if (status.viewerReady && (!status.starter || status.starter.phase === 'complete')) interval = 2500
       } catch (error) {
@@ -170,7 +179,7 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview }) 
     }
     void check()
     return () => { abort.abort(); clearTimeout(timer) }
-  }, [sessionId, viewerId])
+  }, [sessionId, viewerId, retry, attachedHost])
 
   const askLabel = nativePreview ? label.previewAsk : label.ask
   const renderFailed = live?.renderState === 'error'
@@ -193,7 +202,7 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview }) 
   }
   return <div className="mv-workbench-toolbar">
     <div className="mv-workbench-measure">
-      <span role="status" title={live?.error ?? live?.state?.lastFailure?.message}>{renderFailed ? label.renderError : live?.viewerReady ? label.ready : label.rendering}</span>
+      <span role="status" title={live?.error ?? live?.state?.recoveryFailure?.message ?? live?.state?.lastFailure?.message}>{renderFailed ? label.renderError : live?.viewerReady ? label.ready : label.rendering}</span>
       {renderFailed && <button type="button" onClick={retry}>{label.retry}</button>}
       <button type="button" aria-expanded={!!selection} disabled={sending || !live?.viewerReady}
         onClick={() => selection ? setSelection(null) : void submit('capture-selection', {})}>{askLabel}</button>
@@ -226,7 +235,8 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview }) 
 }
 
 function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, move, retry, reveal, nativePreview }) {
-  const frame = useRef(null)
+  const surface = useRef(null)
+  const attachedHost = useRef(null)
   const container = useRef(null)
   const mode = useRef(layout === 'pane' && move ? 'fullscreen' : 'inline')
   const moveRef = useRef(move)
@@ -237,8 +247,16 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
 
   useLayoutEffect(() => {
     const scope = new AbortController()
+    const token = crypto.randomUUID()
+    let hostId
     const shell = container.current
-    const viewer = frame.current
+    // WindowProxy survives iframe navigation. A fresh iframe prevents delayed
+    // messages from a previous document from acquiring this attachment token.
+    const viewer = document.createElement('iframe')
+    viewer.title = title || label.title
+    viewer.setAttribute('sandbox', 'allow-scripts allow-downloads')
+    viewer.allow = 'clipboard-write *'
+    viewer.referrerPolicy = 'no-referrer'
     const send = message => viewer.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*')
     const notify = (method, params) => send({ method, params })
     const revealCard = () => {
@@ -287,7 +305,7 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
     }
 
     async function onMessage(event) {
-      if (event.source !== viewer.contentWindow || event.origin !== 'null') return
+      if (!viewer.isConnected || event.source !== viewer.contentWindow || event.origin !== 'null') return
       const { id, method, params } = event.data ?? {}
       if (method === 'ui/notifications/initialized') {
         notify('ui/notifications/tool-input', { arguments: data.args })
@@ -325,7 +343,7 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
           }
           case 'tools/call':
           case 'resources/read':
-            result = (await workbenchApi(sessionId, viewerId, 'rpc', { method, params }, scope.signal)).result
+            result = (await workbenchApi(sessionId, viewerId, 'rpc', { token, hostId, method, params }, scope.signal)).result
             if (reveal && params.name === 'structure.acknowledge_renderer_hydrated' && result.structuredContent?.ready) {
               const bounds = viewer.getBoundingClientRect()
               if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) requestAnimationFrame(revealCard)
@@ -358,9 +376,10 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
     window.addEventListener('message', onMessage, { signal: scope.signal })
     window.addEventListener('keydown', handleEscape, { signal: scope.signal })
     window.addEventListener('blur', () => setTimeout(markActive, 0), { signal: scope.signal })
-    const token = crypto.randomUUID()
-    void workbenchApi(sessionId, viewerId, 'attach-renderer', { token }, scope.signal).then(async () => {
+    void workbenchApi(sessionId, viewerId, 'attach-renderer', { token }, scope.signal).then(async attachment => {
       if (scope.signal.aborted) return
+      hostId = attachment.hostId
+      attachedHost.current = hostId
       if (reveal) {
         viewer.addEventListener('load', () => requestAnimationFrame(revealCard), { once: true, signal: scope.signal })
       }
@@ -370,34 +389,40 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
         throw new Error(result.error ?? `HTTP ${response.status}`)
       }
       const html = await response.text()
-      if (!scope.signal.aborted) viewer.srcdoc = html
+      if (!scope.signal.aborted) {
+        viewer.srcdoc = html
+        surface.current.append(viewer)
+      }
     }).catch(error => {
       if (!scope.signal.aborted) setMoveError(error.message)
     })
     return () => {
       notify('ui/resource-teardown', {})
       scope.abort()
+      attachedHost.current = null
+      viewer.remove()
       void request(`${WORKBENCH_ROUTE}/api`, {
         method: 'POST', keepalive: true, body: { action: 'detach-renderer', sessionId, viewerId, token },
       }).catch(() => {})
       if (shell.hasAttribute('popover')) shell.hidePopover()
       setMode.current = null
     }
-  }, [frameUrl, sessionId, viewerId, data, reveal])
+  }, [frameUrl, sessionId, viewerId, data, reveal, title])
 
   return <div className={`mv-workbench-frame mv-workbench-${layout}${fullscreen ? ' mv-workbench-fullscreen' : ''}`} ref={container}>
     {fullscreen && <button type="button" className="mv-workbench-exit" onClick={() => setMode.current?.('inline')}>
       {label.closeFullscreen}
     </button>}
-    <ViewerToolbar sessionId={sessionId} viewerId={viewerId} examples={data.examples} retry={retry} nativePreview={nativePreview} />
+    <ViewerToolbar sessionId={sessionId} viewerId={viewerId} examples={data.examples} retry={retry} nativePreview={nativePreview} attachedHost={attachedHost} />
     {moveError && <div className="mv-empty" role="alert">{moveError}</div>}
     <ResidueDistance sessionId={sessionId} viewerId={viewerId} lastDistance={data.lastDistance} />
-    <iframe title={title || label.title} ref={frame} sandbox="allow-scripts allow-downloads" allow="clipboard-write *" referrerPolicy="no-referrer" />
+    <div className="mv-workbench-surface" ref={surface} />
   </div>
 }
 
 function WorkbenchFrame({ sessionId, id, layout, title, move, reveal, nativePreview }) {
   const [retry, setRetry] = useState(0)
+  const retryMount = React.useCallback(() => setRetry(value => value + 1), [])
   const frameUrl = workbenchResourceUrl('frame', sessionId, id)
   const state = useWorkbenchData(workbenchResourceUrl('setup', sessionId, id), undefined, retry)
   if (state?.error) return <div className="mv-empty" role="alert">
@@ -405,7 +430,7 @@ function WorkbenchFrame({ sessionId, id, layout, title, move, reveal, nativePrev
   </div>
   if (!state?.data) return <p className="mv-empty" role="status">{label.loading}</p>
   return <FullWorkbench frameUrl={frameUrl} sessionId={sessionId} viewerId={id} data={state.data} layout={layout}
-    title={title} move={move} reveal={reveal} nativePreview={nativePreview} retry={() => setRetry(value => value + 1)} />
+    title={title} move={move} reveal={reveal} nativePreview={nativePreview} retry={retryMount} />
 }
 
 function sessionCards() {
@@ -609,6 +634,7 @@ export const WORKBENCH_STYLE = `
 .mv-workbench-frame { position: relative; width: 100%; min-width: 0; display: flex; flex-direction: column; }
 .mv-workbench-chat { height: clamp(430px, 65vh, 680px); }
 .mv-workbench-pane { height: 100%; min-height: 430px; }
+.mv-workbench-surface { display: contents; }
 .mv-workbench-frame iframe { display: block; width: 100%; flex: 1; min-height: 0; border: 0; }
 .mv-workbench-fullscreen { position: fixed; inset: 0; z-index: 10000; margin: 0; padding: 0; border: 0; width: 100vw; height: 100dvh; max-height: none; background: Canvas; color: CanvasText; }
 .mv-workbench-fullscreen::backdrop { background: Canvas; }

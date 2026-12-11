@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { downloadStructureBytes, MAX_STRUCTURE_BYTES } from './download.js'
 import { connectWorkbench } from './workbench-engine.js'
+import { WorkbenchRenderers } from './workbench-renderers.js'
 import { guideTopics, workbenchGuidance, workbenchGuide } from './workbench-guidance.js'
 import { prepareStarter, runStarter, starters } from './starter-examples.js'
 import { PLUGIN_ID, STRUCTURE_EXTENSIONS, WORKBENCH_ROUTE, WORKBENCH_TOOL, workbenchId } from './workbench-contract.js'
@@ -321,7 +322,8 @@ export function registerWorkbench(ctx, turns) {
   const previewOpens = new Map()
   const openRequests = new Map()
   const starterRuns = new Map()
-  const renderers = new Map()
+  const renderers = new WorkbenchRenderers()
+  const hostInstanceId = randomUUID()
   const selectionDrafts = new Map()
   const latest = new Map()
 
@@ -474,26 +476,6 @@ export function registerWorkbench(ctx, turns) {
     return !!args.exampleId && record.args.exampleId === args.exampleId
   }
 
-  function viewerLifecycle(record, state) {
-    const renderer = renderers.get(record.id)
-    const attached = renderer?.attached === true
-    const stale = renderer && (!attached || renderer.previousIncarnation === undefined ||
-      (renderer.previousIncarnation !== null && state?.rendererIncarnationId === renderer.previousIncarnation) ||
-      (state?.rendererIncarnationId == null && state?.rendered?.observedAtMs < renderer.attachedAt))
-    const mounted = !stale && state?.mounted?.status === 'mounted' && state.mounted.hydrated === true
-    const renderState = stale ? 'pending' : state?.rendered?.status ?? 'pending'
-    const viewerReady = mounted && renderState === 'ready'
-    return {
-      viewerReady,
-      mountState: mounted ? 'mounted' : 'mount-pending',
-      renderState,
-      surfaceState: viewerReady ? 'ready'
-        : renderState === 'error' ? 'render-failed'
-          : mounted ? 'rendering'
-            : attached ? 'mounting' : 'awaiting-surface',
-    }
-  }
-
   async function readViewerStatus(engine, record, signal) {
     const result = await callForViewer(engine, record, 'structure.get_viewer_status', {}, signal)
     if (result.isError || !result.structuredContent) {
@@ -506,21 +488,21 @@ export function registerWorkbench(ctx, turns) {
         rendered: { status: 'pending', renderRevision: null, observedAtMs: null },
         pendingCommands: 0, deliveredCommands: 0, lastFailure: null,
       }
-      return { ...state, ...viewerLifecycle(record, state) }
+      return { ...state, ...renderers.lifecycle(record.id, state) }
     }
     const state = result.structuredContent
-    return { ...state, ...viewerLifecycle(record, state) }
+    return { ...state, ...renderers.lifecycle(record.id, state) }
   }
 
   function pendingViewer(action, record, status) {
     const failed = status.surfaceState === 'render-failed'
-    const code = failed ? 'viewer_render_failed'
+    const code = status.recoveryFailure ? 'viewer_recovery_failed' : failed ? 'viewer_render_failed'
       : status.mountState === 'mounted' ? 'viewer_render_pending' : 'viewer_mount_pending'
-    const summary = failed
+    const summary = status.recoveryFailure?.message ?? (failed
       ? 'Rendering failed. Use Retry on the existing workbench, then check its status.'
       : status.surfaceState === 'awaiting-surface'
         ? 'The workbench session is open and needs its DSH card or sidebar visible. Show the existing workbench, then wait for it to render.'
-        : 'The existing workbench is loading. Use action "wait" or continue once viewerReady is true.'
+        : 'The existing workbench is loading. Use action "wait" or continue once viewerReady is true.')
     return {
       ok: false, action, summary,
       data: {
@@ -922,7 +904,7 @@ export function registerWorkbench(ctx, turns) {
       requestBody: 'buffered',
       fetch: async request => {
         async function run() {
-          const { action, sessionId, viewerId, address, method, params, picks, question, selectionId, placement, exampleId, token } = await parseBody(request)
+          const { action, sessionId, viewerId, address, method, params, picks, question, selectionId, placement, exampleId, token, hostId } = await parseBody(request)
           if (action === 'preview') return json(await openPreview({ sessionId, address }, request.signal))
           const { record, directory } = await getRecord(sessionId, viewerId)
           if (action === 'activate') {
@@ -935,19 +917,16 @@ export function registerWorkbench(ctx, turns) {
             return json({ ok: true })
           }
           if (action === 'detach-renderer') {
-            const renderer = renderers.get(record.id)
-            if (renderer?.token === token) renderer.attached = false
+            renderers.detach(record.id, token)
             return json({ ok: true })
           }
-          const engine = await engineFor(directory, record.root)
           if (action === 'attach-renderer') {
             if (typeof token !== 'string' || !openIntentUuid.test(token)) throw new Error('Invalid renderer ID.')
-            const renderer = { token, attached: true, attachedAt: Date.now(), previousIncarnation: undefined }
-            renderers.set(record.id, renderer)
-            const state = await readViewerStatus(engine, record, request.signal)
-            renderer.previousIncarnation = state.rendererIncarnationId ?? null
-            return json({ ok: true })
+            request.signal.throwIfAborted()
+            renderers.attach(record.id, token)
+            return json({ ok: true, hostId: hostInstanceId })
           }
+          const engine = await engineFor(directory, record.root)
           if (action === 'status') {
             const state = await readViewerStatus(engine, record, request.signal)
             const starter = record.starterId ? await maybeStartExample(engine, record, directory, state) : undefined
@@ -955,7 +934,7 @@ export function registerWorkbench(ctx, turns) {
               phase: 'complete', results: starter.results.map(({ tool, summary }) => ({ tool, summary })),
             } : starter
             const { viewerReady, mountState, renderState, surfaceState } = state
-            return json({ state, viewerReady, mountState, renderState, surfaceState, starter: publicStarter })
+            return json({ hostId: hostInstanceId, state, viewerReady, mountState, renderState, surfaceState, starter: publicStarter })
           }
           if (action === 'launch-example') {
             const starter = starters.get(exampleId)
@@ -990,11 +969,13 @@ export function registerWorkbench(ctx, turns) {
             return measured.ok ? json(measured) : json({ error: measured.summary }, 400)
           }
           if (action !== 'rpc') return json({ error: 'Unknown molecular workbench operation.' }, 400)
+          if (hostId !== hostInstanceId) return json({ error: 'The molecular workbench host restarted.', code: 'renderer_host_restarted' }, 409)
+          const invoke = () => engine.request(method, params, request.signal)
           if (method === 'tools/call' && visibleTo(engine.tools.get(params?.name), 'app') && !blockedOpen.has(params.name)) {
-            return json({ result: await engine.request(method, params, request.signal) })
+            return json({ result: await renderers.rpc(record.id, token, method, params, invoke) })
           }
           if (method === 'resources/read' && typeof params?.uri === 'string') {
-            return json({ result: await engine.request(method, params, request.signal) })
+            return json({ result: await renderers.rpc(record.id, token, method, params, invoke) })
           }
           return json({ error: 'Unknown molecular workbench renderer operation.' }, 400)
         }

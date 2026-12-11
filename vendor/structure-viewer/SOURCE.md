@@ -12,6 +12,8 @@ and [1EMA](https://www.rcsb.org/structure/1EMA) coordinate files are bundled fro
 RCSB PDB under CC0 1.0.
 The DSH adapter lives outside this directory. The build script
 `scripts/patch-structure-viewer.mjs` patches `dist/server.mjs` to support
-atomic batches of show actions and add provenance to saved exports and renders.
+atomic batches of show actions, attribute saved exports and renders, and restore
+CIF files with leading comments. The server and viewer patches preserve the reason
+a scene could not be restored.
 It patches `dist/views/viewer.bundle` to identify DSH and the upstream runtime in
 PDB, mmCIF, and BinaryCIF coordinate exports.
