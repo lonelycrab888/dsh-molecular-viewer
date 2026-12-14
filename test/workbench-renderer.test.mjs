@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { WorkbenchRenderers } from '../src/workbench-renderers.js'
 import { registerWorkbench } from '../src/workbench.js'
-import { WORKBENCH_ROUTE } from '../src/workbench-contract.js'
+import { canReloadScene, WORKBENCH_ROUTE } from '../src/workbench-contract.js'
 
 // Exercise the registered tool, HTTP handlers, and bundled MCP server. The test
 // supplies only the DSH services and the renderer side of the command protocol.
-test('renderer ownership survives retries, overlapping surfaces and host restart', async t => {
+async function createHost(t, { localFile = false } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'molecular-workbench-'))
   const originalHome = process.env.DSH_HOME
   process.env.DSH_HOME = workspace
@@ -42,7 +43,12 @@ test('renderer ownership survives retries, overlapping surfaces and host restart
   })
   startHost()
   const execute = args => tool.execute(args, { agent, signal })
-  const opened = await execute({ action: 'open', exampleId: 'gfp-1ema' })
+  const openIntentId = randomUUID()
+  if (localFile) {
+    await copyFile(new URL('../vendor/structure-viewer/examples/1EMA.pdb', import.meta.url), join(workspace, '1EMA.pdb'))
+  }
+  const source = localFile ? { source: '1EMA.pdb' } : { exampleId: 'gfp-1ema' }
+  const opened = await execute({ action: 'open', ...source, openIntentId })
   assert.ok(opened.ok, opened.summary)
   const { viewerId } = opened.data
   const address = { sessionId: agent.id, viewerId }
@@ -62,12 +68,12 @@ test('renderer ownership survives retries, overlapping surfaces and host restart
   const sessionId = setup.result.structuredContent.viewerSessionId
   const presentationToken = setup.result._meta['openai/viewerPresentation'].presentationToken
   const status = async () => (await execute({ action: 'status', viewerId })).data
-  async function attach() {
+  async function attach(fields = {}) {
     const token = randomUUID()
-    const result = await api('attach-renderer', { token })
+    const result = await api('attach-renderer', { token, ...fields })
     assert.ok(result.ok, result.error)
-    const rpc = (name, args) => api('rpc', {
-      token, hostId: result.hostId, method: 'tools/call', params: { name, arguments: { sessionId, ...args } },
+    const rpc = (name, args, fields) => api('rpc', {
+      token, hostId: result.hostId, method: 'tools/call', params: { name, arguments: { sessionId, ...args } }, ...fields,
     })
     return { token, rpc, hostId: result.hostId }
   }
@@ -94,6 +100,67 @@ test('renderer ownership survives retries, overlapping surfaces and host restart
     return renderer
   }
 
+  async function checkCommand(surface, renderer, afterRevision = 0) {
+    const operation = execute({ action: 'run', viewerId, operation: 'structure.list_structures' })
+    const delivery = await surface.rpc('structure.wait_for_viewer_command', {
+      renderer, presentationToken, afterRevision, timeoutMs: 5000,
+    })
+    const command = delivery.result?.structuredContent?.command
+    assert.ok(command, JSON.stringify(delivery))
+    const completed = await surface.rpc('structure.complete_viewer_command', {
+      commandId: command.commandId, renderer, applied: true, message: 'Objects listed.', state: { objects: [] },
+    })
+    assert.ok(completed.result?.structuredContent?.completed, JSON.stringify(completed))
+    assert.equal((await operation).ok, true)
+  }
+
+  const owner = createHash('sha256').update(agent.id).digest('hex')
+  const engineDirectory = join(workspace, 'cache', 'dsh-molecular-workbench', owner, viewerId, 'engine')
+  async function expireResource() {
+    const file = setup.result._meta['openai/viewerFile'].primaryFile
+    await stopHost()
+    // Invalidate only the disposable profile's resource binding.
+    await rm(join(engineDirectory, file.uri.split('/').at(-1) + '.json'))
+    startHost()
+  }
+  return { execute, viewerId, api, status, attach, mount, presentationToken, startHost, stopHost, checkCommand,
+    resource, setup, expireResource, openIntentId }
+}
+
+test('an expired bundled example is reverified once on upgrade without changing the workbench ID', async t => {
+  const { viewerId, execute, setup, resource, expireResource, startHost, stopHost, openIntentId } = await createHost(t)
+  const primary = result => result._meta['openai/viewerFile'].primaryFile
+  await expireResource()
+  const readSetup = async () => {
+    const response = await resource('setup')
+    const data = await response.json()
+    assert.equal(response.status, 200, data.error)
+    return data
+  }
+  const [first, second] = await Promise.all([readSetup(), readSetup()])
+  assert.equal(primary(first.result).name, '1EMA.pdb')
+  assert.notEqual(primary(first.result).uri, primary(setup.result).uri)
+  assert.equal(primary(first.result).uri, primary(second.result).uri)
+  const replay = await execute({ action: 'open', exampleId: 'gfp-1ema', openIntentId })
+  assert.equal(replay.data?.viewerId, viewerId, replay.summary)
+  await stopHost()
+  startHost()
+  assert.equal(primary((await readSetup()).result).uri, primary(first.result).uri)
+})
+
+test('a workspace file named 1EMA.pdb never falls back to the bundled example', async t => {
+  const { setup, resource, expireResource, api, attach } = await createHost(t, { localFile: true })
+  await expireResource()
+  const restored = await (await resource('setup')).json()
+  assert.deepEqual(restored.result, setup.result)
+  const { token, hostId } = await attach()
+  const { uri } = restored.result._meta['openai/viewerFile'].primaryFile
+  const result = await api('rpc', { token, hostId, method: 'resources/read', params: { uri } })
+  assert.match(result.error, /STRUCTURE_VIEWER_CHAT_RESOURCE_UNAVAILABLE/)
+})
+
+test('renderer ownership survives retries, overlapping surfaces and host restart', async t => {
+  const { execute, viewerId, api, status, attach, mount, presentationToken, startHost, stopHost, checkCommand } = await createHost(t)
   const original = await attach()
   await mount(original)
   assert.equal((await status()).viewerReady, true)
@@ -108,17 +175,7 @@ test('renderer ownership survives retries, overlapping surfaces and host restart
   await api('detach-renderer', { token: original.token })
   assert.ok((await original.rpc('structure.claim_renderer', { presentationToken, mountId: randomUUID() })).error)
   assert.equal((await execute({ action: 'wait', waitTimeoutMs: 0, viewerId })).ok, true)
-  const operation = execute({ action: 'run', viewerId, operation: 'structure.list_structures' })
-  const delivery = await replacement.rpc('structure.wait_for_viewer_command', {
-    renderer, presentationToken, afterRevision: 0, timeoutMs: 5000,
-  })
-  const command = delivery.result?.structuredContent?.command
-  assert.ok(command, JSON.stringify(delivery))
-  const completed = await replacement.rpc('structure.complete_viewer_command', {
-    commandId: command.commandId, renderer, applied: true, message: 'Objects listed.', state: { objects: [] },
-  })
-  assert.ok(completed.result?.structuredContent?.completed, JSON.stringify(completed))
-  assert.equal((await operation).ok, true)
+  await checkCommand(replacement, renderer)
 
   await stopHost()
   startHost()
@@ -128,11 +185,126 @@ test('renderer ownership survives retries, overlapping surfaces and host restart
   const restarted = await api('status', {})
   assert.notEqual(restarted.hostId, replacement.hostId)
   assert.equal(restarted.surfaceState, 'awaiting-surface')
-  const remount = await attach()
+  assert.equal((await api('attach-renderer', { token: randomUUID(), ifVacant: true, hostId: replacement.hostId })).ok, false)
+  const remount = await attach({ ifVacant: true, hostId: restarted.hostId })
   await mount(remount)
   assert.equal((await status()).viewerReady, true)
   await api('detach-renderer', { token: remount.token })
   const commandWithoutSurface = await execute({ action: 'run', viewerId, operation: 'structure.list_structures' })
   assert.equal(commandWithoutSurface.ok, false)
   assert.equal(commandWithoutSurface.data.surfaceState, 'awaiting-surface')
+})
+
+test('only a fresh command poll from the current renderer can resume an idle workbench', async t => {
+  const { execute, viewerId, api, status, attach, mount, presentationToken, checkCommand } = await createHost(t)
+  const original = await attach()
+  const originalRenderer = await mount(original)
+  const replacement = await attach()
+  const renderer = await mount(replacement)
+  await checkCommand(replacement, renderer)
+  // The iframe can outlive its host-side attachment. Engine observations
+  // alone must not make a detached viewer appear to be accepting commands.
+  const before = await status()
+  await api('detach-renderer', { token: replacement.token })
+  const gap = await status()
+  assert.equal(gap.viewerReady, false)
+  assert.equal(gap.mountState, 'mount-pending')
+  assert.equal(gap.renderState, 'pending')
+  assert.equal(gap.surfaceState, 'awaiting-surface')
+  assert.equal(gap.mounted.status, 'pending')
+  assert.equal(gap.mounted.hydrated, false)
+  assert.equal(gap.rendered.status, 'pending')
+  assert.deepEqual(gap.lastRendererObservation.mounted, before.mounted)
+  assert.deepEqual(gap.lastRendererObservation.rendered, before.rendered)
+  const pending = await execute({ action: 'wait', viewerId, waitTimeoutMs: 0 })
+  assert.equal(pending.data.mounted.status, 'pending')
+  assert.equal(pending.data.rendered.status, 'pending')
+  assert.equal(pending.data.lastRendererEvent, 'no-attached-surface')
+  const blocked = await execute({ operation: 'structure.list_structures', viewerId })
+  assert.equal(blocked.data.code, 'viewer_mount_pending')
+  assert.equal(blocked.data.pendingCommands, 0)
+  const poll = (identity, fields) => replacement.rpc('structure.wait_for_viewer_command', {
+    renderer: identity, presentationToken, afterRevision: before.commandRevision, timeoutMs: 0,
+  }, fields)
+  // Status reads, delayed RPCs, and even the first poll cannot restore a mount.
+  assert.equal((await api('status', {})).recoveryId, undefined)
+  assert.ok((await replacement.rpc('structure.validate_renderer', { renderer })).error)
+  const { recoveryId } = await poll(renderer)
+  assert.ok(recoveryId)
+  assert.ok((await replacement.rpc('structure.wait_for_viewer_command', {
+    sessionId: randomUUID(), renderer, presentationToken, timeoutMs: 0,
+  }, { recoveryId })).error)
+  assert.ok((await poll(renderer, { recoveryId, hostId: randomUUID() })).error)
+  assert.ok((await poll(renderer, { recoveryId, token: randomUUID() })).error)
+  assert.ok((await poll(renderer, { recoveryId: randomUUID() })).error)
+  assert.ok((await poll(originalRenderer, { recoveryId })).error)
+  assert.equal((await status()).viewerReady, false)
+  const waiting = execute({ action: 'wait', viewerId, waitTimeoutMs: 2000 })
+  assert.equal((await poll(renderer, { recoveryId })).result.structuredContent.command, null)
+  assert.equal((await waiting).ok, true)
+  const after = await status()
+  assert.equal(after.rendererIncarnationId, before.rendererIncarnationId)
+  assert.equal(after.lastRendererEvent, 'reattached')
+  assert.equal(after.commandRevision, before.commandRevision)
+  assert.ok((await poll(renderer, { recoveryId })).error)
+  await checkCommand(replacement, renderer, after.commandRevision)
+  assert.equal((await status()).commandRevision, before.commandRevision + 1)
+  // An auto-remount must never preempt an existing or just-arriving renderer.
+  const conditional = { hostId: replacement.hostId, ifVacant: true }
+  assert.equal((await api('attach-renderer', { ...conditional, token: randomUUID() })).ok, false)
+  await api('detach-renderer', { token: replacement.token })
+  const stale = await poll(renderer)
+  assert.ok(stale.recoveryId)
+  await api('detach-renderer', { token: replacement.token })
+  assert.ok((await poll(renderer, { recoveryId: stale.recoveryId })).error)
+  const next = await attach(conditional)
+  await mount(next)
+  assert.equal((await status()).viewerReady, true)
+})
+
+test('an unmount, takeover or expired challenge during ownership validation cancels recovery', async t => {
+  let time = 0
+  t.mock.method(performance, 'now', () => time)
+  for (const change of ['detach', 'takeover', 'expired']) {
+    const registry = new WorkbenchRenderers()
+    const state = { rendererIncarnationId: 'original', mounted: { status: 'mounted', hydrated: true },
+      rendered: { status: 'ready' } }
+    const gap = registry.lifecycle('viewer', state)
+    const ticket = registry.offerRecovery('viewer', 'original', { ...state, ...gap })
+    assert.ok(ticket)
+    const check = Promise.withResolvers()
+    const result = registry.resume('viewer', 'original', ticket, () => check.promise)
+    if (change === 'detach') registry.detach('viewer', 'original')
+    if (change === 'takeover') registry.attach('viewer', 'replacement')
+    if (change === 'expired') time += 11_000
+    check.resolve(true)
+    assert.equal(await result, false)
+    assert.equal(registry.lifecycle('viewer', state).surfaceState, change === 'takeover' ? 'mounting' : 'awaiting-surface')
+  }
+})
+
+test('automatic reload preserves outstanding commands and scenes without a current checkpoint', () => {
+  const state = { sceneApplied: { sceneRevision: 10, synchronizationStatus: 'synced' } }
+  assert.equal(canReloadScene({}), true)
+  for (const sceneRevision of [null, 9, 10, 11]) {
+    state.durablySaved = { sceneRevision }
+    assert.equal(canReloadScene(state), sceneRevision >= 10)
+  }
+  assert.equal(canReloadScene({ ...state, pendingCommands: 1 }), false)
+  assert.equal(canReloadScene({ ...state, deliveredCommands: 1 }), false)
+})
+
+test('the age of engine observations does not expire a mounted renderer', async () => {
+  const registry = new WorkbenchRenderers()
+  registry.attach('viewer', 'surface')
+  await registry.rpc('viewer', 'surface', 'tools/call', { name: 'structure.claim_renderer' },
+    async () => ({ structuredContent: { rendererIncarnationId: 'live' } }))
+  for (const observationAgeMs of [0, 30_000, 90_000, 3_600_000]) {
+    const live = registry.lifecycle('viewer', {
+      rendererIncarnationId: 'live', observationAgeMs,
+      mounted: { status: 'mounted', hydrated: true }, rendered: { status: 'ready' },
+    })
+    assert.equal(live.viewerReady, true)
+    assert.equal(live.lastRendererObservation, undefined)
+  }
 })

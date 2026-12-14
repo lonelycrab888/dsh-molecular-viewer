@@ -27,6 +27,10 @@
 
 `open` 返回后，工作台卡片立即进入对话，`run_code` 中的调用也是如此。打开结果会分别报告会话创建和渲染就绪。如果 `viewerReady` 为 `false`，用返回的 `viewerId` 调用 `wait`。卡片和侧栏之间迁移时，就绪状态跟踪当前场景所属的渲染器。若工作台仍在等待显示，在 DSH 中展开同一个卡片或侧栏，再用原 ID 继续。画布就绪前，场景操作会直接返回状态码，不会加入渲染器的命令队列。`status` 可查询 `surfaceState`、`mountState` 和 `renderState`。
 
+**空闲与重连。** 无需定期拖动画布。`observationAgeMs` 表示距上次引擎状态更新的时间，空闲本身不会使连接过期。连接中断时，`mounted` 和 `rendered` 显示当前状态，上次引擎记录保留在 `lastRendererObservation`。保持原卡片或侧栏可见，用同一 `viewerId` 调用 `wait`。工作台会尝试接回原画布。若需重载，未保存的场景或仍在处理的命令会阻止自动重载。其他窗口仍在控制工作台时，原画布会等待其释放。
+
+若升级插件导致内置 `gfp-1ema` 的文件引用失效，重新打开原卡片时，引擎会校验当前包内的示例并更新引用，工作台 ID 保持不变。工作区中的同名文件仍按原路径和文件标识校验。
+
 例如，`{"action":"run","operation":"structure.get_state"}` 读取当前场景。也可把 `structure.get_state` 直接填入 `action`，或只传 `operation`。打开结构之前即可调用 `operations`、`help` 和 `guide`。残基 SASA 的第一个选区应包含完整分子遮挡环境，第二个选区只指定需要输出的残基。
 
 `structure.molecular_action` 接受一个动作，也可以在 `arguments.action` 中传入 1 到 32 个 `show` 动作。批量显示作为一次可撤销的场景变更提交，任一目标无效时整组不应用。省略 `arguments.expectedRevision` 会读取当前场景修订号。也可显式传入修订号，防止覆盖读取后发生的变更。
@@ -51,21 +55,21 @@
 
 ## 安装
 
-插件 **v0.2.5** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
+插件 **v0.2.6** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
 
-将以下命令中的 `/path/to/` 替换为 v0.2.5 安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装。
+将以下命令中的 `/path/to/` 替换为 v0.2.6 安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装。
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.5.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.6.tgz
 ```
 
 安装后重新启动 Desktop。Web 界面使用独立配置，可运行以下命令。
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.5.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.6.tgz
 ```
 
-安装后可打开 `gfp-1ema`，等到 `viewerReady: true` 后在同一工作台执行 `structure.list_structures`。点击 **Open viewer** 移到侧栏，再用 **Return to chat** 返回并重新执行该命令。验证恢复时，可先更改一个 AlphaFold CIF 的显示样式，切到另一对话，再返回原卡片检查样式是否保留。在可写工作区中，可用 **导入结构文件** 验证本地文件上传。
+安装后可打开 `gfp-1ema`，等到 `viewerReady: true` 后在同一工作台执行 `structure.list_structures`。让卡片保持展开，静置 90 秒后再次执行，确认无需拖动即可列出 1EMA。点击 **Open viewer** 移到侧栏，再用 **Return to chat** 返回并重新执行该命令。验证恢复时，可先更改一个 AlphaFold CIF 的显示样式，切到另一对话，再返回原卡片检查样式是否保留。在可写工作区中，可用 **导入结构文件** 验证本地文件上传。
 
 ## 开发与许可证
 

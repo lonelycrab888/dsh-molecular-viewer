@@ -33,6 +33,10 @@ Opening the same unchanged source in the same DSH conversation and workspace reu
 
 The DSH card appears as soon as the opening tool returns, including for calls made from `run_code`. `open` reports session creation and rendering readiness separately. If `viewerReady` is false, call `wait` with the returned `viewerId` and continue once it reports true. Readiness follows the renderer that owns the current scene when you move the workbench between the card and the sidebar. If the viewer still needs a visible DSH surface, show the existing card or sidebar and use the same ID. A scene command sent before readiness returns a lifecycle code without entering the renderer queue. `status` reports `surfaceState`, `mountState`, and `renderState` without sending a scene command.
 
+**Idle and reconnect behavior.** The viewer does not require periodic interaction. `observationAgeMs` measures time since the last engine state update. If the connection drops, `mounted` and `rendered` describe the current connection and `lastRendererObservation` retains the previous engine report. Keep the card or sidebar visible and call `wait` with the same `viewerId`. The workbench tries to reconnect the original frame. Unsaved changes and outstanding commands block automatic reloads. If another window controls this viewer, the original frame waits for it to release control.
+
+If an upgrade invalidates the bundled `gfp-1ema` file reference, opening the original card verifies the installed example again and renews the reference under the same viewer ID. Workspace files with the same name retain their original path and file identity checks.
+
 Compare structures by opening one viewer, then running `structure.add_structure` and `structure.align_structures` in that same viewer. Pass `viewerId` when targeting a particular card.
 
 For `structure.molecular_action`, use a single typed action or an array of 1 to
@@ -61,21 +65,21 @@ The workbench keeps private recovery checkpoints in the local DSH cache. Reopeni
 
 ## Install
 
-Plugin **v0.2.5** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
+Plugin **v0.2.6** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
 
-Replace `/path/to/` in the commands below with the directory containing the v0.2.5 installation archive. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing.
+Replace `/path/to/` in the commands below with the directory containing the v0.2.6 installation archive. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing.
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.5.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.6.tgz
 ```
 
 Restart Desktop after installation. For the Web interface, install into its own profile.
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.5.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.6.tgz
 ```
 
-To check the installation, open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Move it to the sidebar with **Open viewer**, select **Return to chat**, and repeat the command. To check recovery, change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation. In a writable workspace, **Import structures** can verify local file uploads.
+To check the installation, open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Leave the card open for 90 seconds and repeat the command without dragging the structure. Move it to the sidebar with **Open viewer**, select **Return to chat**, and repeat the command. To check recovery, change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation. In a writable workspace, **Import structures** can verify local file uploads.
 
 ## Development and licensing
 

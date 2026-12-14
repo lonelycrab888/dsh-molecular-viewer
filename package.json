@@ -1,6 +1,6 @@
 {
   "name": "dsh-molecular-viewer",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "A live 3D molecular structure viewer for DeepSeek Harness, controlled by the agent and the user.",
   "repository": {
     "type": "git",

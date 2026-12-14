@@ -179,6 +179,14 @@ async function callForViewer(engine, record, operation, input, signal) {
   return engine.call(operation, { ...input, sessionId: record.sessionId }, signal)
 }
 
+async function issuePresentation(engine, args, signal) {
+  const presentation = await engine.call('structure.open_from_chat', args, signal)
+  const sessionId = presentation.structuredContent?.viewerSessionId
+  const template = presentation._meta?.['openai/outputTemplate']
+  if (presentation.isError || !sessionId || !template) throw new Error(publicResult('open', presentation).summary)
+  return { sessionId, template, presentation }
+}
+
 async function runForViewer(engine, record, directory, operation, input, signal) {
   const result = await callForViewer(engine, record, operation, input, signal)
   if (!result.isError && result.structuredContent?.applied !== false && operation === 'structure.control_viewer' && input.action === 'measure_residue_distance') {
@@ -319,6 +327,7 @@ const tool = {
 
 export function registerWorkbench(ctx, turns) {
   const engines = new Map()
+  const exampleChecks = new Map()
   const previewOpens = new Map()
   const openRequests = new Map()
   const starterRuns = new Map()
@@ -403,20 +412,16 @@ export function registerWorkbench(ctx, turns) {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     try {
       const engine = await engineFor(directory, root)
-      const presentation = await engine.call('structure.open_from_chat', args, signal)
-      const sessionId = presentation.structuredContent?.viewerSessionId
-      const template = presentation._meta?.['openai/outputTemplate']
-      if (presentation.isError || !sessionId || !template) {
-        throw new Error(publicResult('open', presentation).summary)
-      }
+      const issued = await issuePresentation(engine, args, signal)
       const record = {
-        id, owner, root, openedAt: Date.now(), sessionId, template, presentation, args, previewAddress,
+        id, owner, root, openedAt: Date.now(), ...issued, args, previewAddress,
         sourceKey: input.sourceKey, starterId: input.starterId, cardTurn: input.cardTurn,
         title: starters.get(input.starterId)?.title ?? (path ? basename(path) : 'Green fluorescent protein (1EMA)'),
         placement: input.placement ?? 'inline',
       }
       await writePrivateJson(directory, 'viewer.json', record)
       await activate(record)
+      if (args.exampleId === 'gfp-1ema') exampleChecks.set(id, Promise.resolve(record))
       return record
     } catch (error) {
       const engine = engines.get(directory)
@@ -425,6 +430,38 @@ export function registerWorkbench(ctx, turns) {
       await rm(directory, { recursive: true, force: true })
       throw error
     }
+  }
+
+  // Reinstalling the plugin can replace its bundled 1EMA file even at the
+  // same path. Let the engine verify the packaged example again. Never
+  // rebind a workspace file, a preview or an already mounted viewer.
+  function setupRecord(record, directory) {
+    if (record.args.exampleId !== 'gfp-1ema' || record.args.path || record.previewAddress) return record
+    const pending = exampleChecks.get(record.id)
+    if (pending) return pending
+    const check = (async () => {
+      const engine = await engineFor(directory, record.root)
+      const uri = record.presentation._meta['openai/viewerFile'].primaryFile.uri
+      try {
+        await engine.request('resources/read', { uri })
+        return record
+      } catch (error) {
+        if (!errorText(error).includes('[STRUCTURE_VIEWER_CHAT_RESOURCE_UNAVAILABLE]') ||
+            renderers.hasSurface(record.id)) throw error
+      }
+      const args = { exampleId: 'gfp-1ema', openIntentId: randomUUID() }
+      const issued = await issuePresentation(engine, { ...args, reopen: true })
+      const { record: current } = await getRecord(record.owner, record.id)
+      if (current.sessionId !== record.sessionId || renderers.hasSurface(record.id)) return current
+      const refreshed = {
+        ...current, ...issued, args, openIntentAliases: [...(current.openIntentAliases ?? []), current.args.openIntentId],
+      }
+      await writePrivateJson(directory, 'viewer.json', refreshed)
+      return refreshed
+    })()
+    exampleChecks.set(record.id, check)
+    check.catch(() => exampleChecks.delete(record.id))
+    return check
   }
 
   function requireWorkspaceWrite(agent) {
@@ -494,6 +531,26 @@ export function registerWorkbench(ctx, turns) {
     return { ...state, ...renderers.lifecycle(record.id, state) }
   }
 
+  // A late in-flight request is insufficient evidence that a frame is still
+  // present. Challenge its next poll before forwarding it to the engine.
+  async function recoverCommandPoll(engine, record, token, args, recoveryId, signal) {
+    if (args?.sessionId !== record.sessionId || typeof token !== 'string' || !openIntentUuid.test(token)) {
+      return json({ error: 'Invalid molecular viewer poll.' }, 400)
+    }
+    if (recoveryId === undefined) {
+      const state = await readViewerStatus(engine, record, signal)
+      signal.throwIfAborted()
+      const challenge = renderers.offerRecovery(record.id, token, state)
+      if (challenge) return json({ recoveryId: challenge })
+      return
+    }
+    const ok = await renderers.resume(record.id, token, recoveryId, async () => {
+      const result = await callForViewer(engine, record, 'structure.validate_renderer', { renderer: args.renderer }, signal)
+      return !signal.aborted && !result.isError && result.structuredContent?.active === true
+    })
+    if (!ok) return json({ error: 'The renderer attachment changed during recovery.' }, 409)
+  }
+
   function pendingViewer(action, record, status) {
     const failed = status.surfaceState === 'render-failed'
     const code = status.recoveryFailure ? 'viewer_recovery_failed' : failed ? 'viewer_render_failed'
@@ -501,7 +558,7 @@ export function registerWorkbench(ctx, turns) {
     const summary = status.recoveryFailure?.message ?? (failed
       ? 'Rendering failed. Use Retry on the existing workbench, then check its status.'
       : status.surfaceState === 'awaiting-surface'
-        ? 'The workbench session is open and needs its DSH card or sidebar visible. Show the existing workbench, then wait for it to render.'
+        ? 'No renderer is connected. Keep the existing card or sidebar visible and use action "wait" with the same viewerId.'
         : 'The existing workbench is loading. Use action "wait" or continue once viewerReady is true.')
     return {
       ok: false, action, summary,
@@ -525,6 +582,9 @@ export function registerWorkbench(ctx, turns) {
       const remaining = deadline - performance.now()
       if (status.renderState === 'error' || remaining <= 0) return pendingViewer(args.action, record, status)
       await delay(Math.min(250, remaining), undefined, { signal })
+      // A concurrent setup may have renewed the packaged example. Keep the
+      // caller's deadline independent of any file verification in progress.
+      if (!status.accepted && exampleChecks.has(record.id)) record = (await getRecord(record.owner, record.id)).record
     }
   }
 
@@ -837,8 +897,9 @@ export function registerWorkbench(ctx, turns) {
           const { record, directory } = await getRecord(query.get('sessionId'), query.get('viewerId'))
           if (action === 'location') return json({ placement: record.placement })
           if (action === 'setup') {
-            const { path, ...publicArgs } = record.args
-            return json({ args: publicArgs, result: record.presentation, lastDistance: (await readLastDistance(directory))?.measurement,
+            const setup = await setupRecord(record, directory)
+            const { path, ...publicArgs } = setup.args
+            return json({ args: publicArgs, result: setup.presentation, lastDistance: (await readLastDistance(directory))?.measurement,
               examples: [...starters.values()].map(({ id, title }) => ({ id, title })) })
           }
           if (action === 'frame') {
@@ -904,7 +965,8 @@ export function registerWorkbench(ctx, turns) {
       requestBody: 'buffered',
       fetch: async request => {
         async function run() {
-          const { action, sessionId, viewerId, address, method, params, picks, question, selectionId, placement, exampleId, token, hostId } = await parseBody(request)
+          const { action, sessionId, viewerId, address, method, params, picks, question, selectionId, placement, exampleId,
+            token, hostId, ifVacant, recoveryId } = await parseBody(request)
           if (action === 'preview') return json(await openPreview({ sessionId, address }, request.signal))
           const { record, directory } = await getRecord(sessionId, viewerId)
           if (action === 'activate') {
@@ -923,8 +985,8 @@ export function registerWorkbench(ctx, turns) {
           if (action === 'attach-renderer') {
             if (typeof token !== 'string' || !openIntentUuid.test(token)) throw new Error('Invalid renderer ID.')
             request.signal.throwIfAborted()
-            renderers.attach(record.id, token)
-            return json({ ok: true, hostId: hostInstanceId })
+            const ok = (!ifVacant || hostId === hostInstanceId) && renderers.attach(record.id, token, !!ifVacant)
+            return json({ ok, hostId: hostInstanceId })
           }
           const engine = await engineFor(directory, record.root)
           if (action === 'status') {
@@ -972,6 +1034,11 @@ export function registerWorkbench(ctx, turns) {
           if (hostId !== hostInstanceId) return json({ error: 'The molecular workbench host restarted.', code: 'renderer_host_restarted' }, 409)
           const invoke = () => engine.request(method, params, request.signal)
           if (method === 'tools/call' && visibleTo(engine.tools.get(params?.name), 'app') && !blockedOpen.has(params.name)) {
+            if (params.name === 'structure.wait_for_viewer_command' &&
+                (recoveryId !== undefined || !renderers.hasSurface(record.id))) {
+              const response = await recoverCommandPoll(engine, record, token, params.arguments, recoveryId, request.signal)
+              if (response) return response
+            }
             return json({ result: await renderers.rpc(record.id, token, method, params, invoke) })
           }
           if (method === 'resources/read' && typeof params?.uri === 'string') {
@@ -987,6 +1054,7 @@ export function registerWorkbench(ctx, turns) {
       for (const task of starterRuns.values()) task.controller.abort()
       await Promise.all([...engines.values()].map(engine => engine.then(item => item.close()).catch(() => {})))
       engines.clear()
+      exampleChecks.clear()
     }
   })
 }

@@ -1,10 +1,21 @@
+import { randomUUID } from 'node:crypto'
+
+const RECOVERY_CHALLENGE_MS = 10_000
+
 // Each DSH surface has its own token. Only the engine's successful claim identifies
 // which surface owns the live Mol* renderer, including during inline/sidebar moves.
 export class WorkbenchRenderers {
   #viewers = new Map()
+  #recoveries = new Map()
 
-  attach(id, token) {
+  hasSurface(id) {
+    return this.#viewers.has(id)
+  }
+
+  attach(id, token, ifVacant = false) {
     let viewer = this.#viewers.get(id)
+    if (ifVacant && viewer) return false
+    this.#recoveries.delete(id)
     if (!viewer) {
       viewer = { mounts: new Map(), claiming: Promise.resolve() }
       this.#viewers.set(id, viewer)
@@ -14,12 +25,42 @@ export class WorkbenchRenderers {
       if (viewer.mounts.size >= 1024) throw new Error('Too many attached molecular viewer surfaces.')
       viewer.mounts.set(token, { lastEvent: 'attached' })
     }
+    return true
   }
 
   detach(id, token) {
+    if (this.#recoveries.get(id)?.token === token) this.#recoveries.delete(id)
     const viewer = this.#viewers.get(id)
     if (!viewer?.mounts.delete(token)) return
     if (viewer.mounts.size === 0) this.#viewers.delete(id)
+  }
+
+  // A live frame must answer a new challenge after attachment loss. Never
+  // resurrect a surface from a late RPC, a cached engine status or a timer.
+  offerRecovery(id, token, state) {
+    const last = state.lastRendererObservation
+    if (this.hasSurface(id) || !state.rendererIncarnationId || last?.mounted?.status !== 'mounted' ||
+        !last.mounted.hydrated || last.rendered?.status !== 'ready') return
+    const recovery = {
+      token, id: randomUUID(), incarnation: state.rendererIncarnationId, expires: performance.now() + RECOVERY_CHALLENGE_MS,
+    }
+    this.#recoveries.set(id, recovery)
+    return recovery.id
+  }
+
+  async resume(id, token, recoveryId, validate) {
+    const recovery = this.#recoveries.get(id)
+    if (!recovery || recovery.id !== recoveryId || recovery.token !== token ||
+        performance.now() >= recovery.expires) return false
+    if (!await validate()) return false
+    // An unmount or a newer attachment may have won while the engine was
+    // checking its durable renderer identity. Do not claim a new generation.
+    if (this.#recoveries.get(id) !== recovery || performance.now() >= recovery.expires ||
+        !this.attach(id, token, true)) return false
+    const mount = this.#viewers.get(id).mounts.get(token)
+    mount.incarnation = recovery.incarnation
+    mount.lastEvent = 'reattached'
+    return true
   }
 
   async rpc(id, token, method, params, invoke) {
@@ -87,6 +128,13 @@ export class WorkbenchRenderers {
       : mounted ? 'rendering' : attached ? 'mounting' : 'awaiting-surface'
     return {
       viewerReady, mountState: mounted ? 'mounted' : 'mount-pending', renderState, surfaceState,
+      // Keep the last engine observation for diagnostics, separate from the
+      // live surface. Its render revision does not prove that a frame exists.
+      ...(!current && state?.rendererIncarnationId && {
+        lastRendererObservation: { mounted: state.mounted, rendered: state.rendered },
+        mounted: { status: 'pending', hydrated: false, observedAtMs: null },
+        rendered: { status: 'pending', renderRevision: null, observedAtMs: null },
+      }),
       lastRendererEvent: surface?.lastEvent ?? 'no-attached-surface',
       ...(recoveryFailure && { recoveryFailure }),
     }

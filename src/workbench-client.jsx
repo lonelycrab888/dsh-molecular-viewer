@@ -1,6 +1,7 @@
 import React from 'react'
 import {
-  BINARY_STRUCTURE_EXTENSIONS, STRUCTURE_EXTENSIONS, WORKBENCH_PREVIEW, WORKBENCH_ROUTE, WORKBENCH_TAB, workbenchId, workbenchResourceUrl,
+  BINARY_STRUCTURE_EXTENSIONS, STRUCTURE_EXTENSIONS, WORKBENCH_PREVIEW, WORKBENCH_ROUTE, WORKBENCH_TAB,
+  canReloadScene, workbenchId, workbenchResourceUrl,
 } from './workbench-contract.js'
 
 const { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } = React
@@ -21,6 +22,9 @@ const label = zh ? {
   ready: '渲染已就绪',
   rendering: '正在连接并渲染…',
   renderError: '渲染失败',
+  otherSurface: '工作台正由其他窗口或标签页控制。',
+  preserved: '正在重连。已保留尚未保存的场景。',
+  reload: '放弃未保存的改动并重新加载',
   ask: '就选区提问',
   previewAsk: '就此预览的选区提问',
   cancel: '取消',
@@ -46,6 +50,9 @@ const label = zh ? {
   ready: 'Renderer ready',
   rendering: 'Connecting and rendering…',
   renderError: 'Rendering failed',
+  otherSurface: 'Another window or tab controls this workbench.',
+  preserved: 'Reconnecting. Keeping the unsaved scene open.',
+  reload: 'Discard unsaved changes and reload',
   ask: 'Ask about selection',
   previewAsk: 'Ask about this preview selection',
   cancel: 'Cancel',
@@ -87,6 +94,10 @@ function workbenchApi(sessionId, viewerId, action, params, signal) {
   return request(`${WORKBENCH_ROUTE}/api`, {
     method: 'POST', body: { action, sessionId, viewerId, ...params }, signal,
   })
+}
+
+function visibleFrame(viewer) {
+  return document.visibilityState === 'visible' && viewer.isConnected && viewer.getClientRects().length > 0
 }
 
 function residueLabel(residue) {
@@ -148,7 +159,7 @@ function ResidueDistance({ sessionId, viewerId, lastDistance }) {
   </div>
 }
 
-function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, attachedHost }) {
+function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, attachment }) {
   const [live, setLive] = useState(null)
   const [selection, setSelection] = useState(null)
   const [question, setQuestion] = useState(label.question)
@@ -157,32 +168,59 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, at
   useEffect(() => {
     const abort = new AbortController()
     let timer
+    let checking = false
+    let disconnectedAt
+    let unsavedFrame
     async function check() {
+      if (checking || abort.signal.aborted) return
+      checking = true
+      clearTimeout(timer)
       let interval = 850
       try {
-        const host = attachedHost.current
+        const frame = attachment.current
         const status = await workbenchApi(sessionId, viewerId, 'status', {}, abort.signal)
-        // A disconnected iframe can stop issuing RPCs. The toolbar still polls
-        // and can restore the visible card if the new host has no surface.
-        if (!abort.signal.aborted && host && attachedHost.current === host && status.hostId !== host &&
-            status.surfaceState === 'awaiting-surface' && document.visibilityState === 'visible') {
-          attachedHost.current = null
-          retry()
-          return
+        if (abort.signal.aborted) return
+        const { state } = status
+        const current = !!frame?.incarnation && frame.hostId === status.hostId &&
+          frame.incarnation === state.rendererIncarnationId
+        if (current && !state.pendingCommands && !state.deliveredCommands) {
+          unsavedFrame = canReloadScene(state) ? undefined : frame
         }
-        if (!abort.signal.aborted) setLive(status)
-        if (status.viewerReady && (!status.starter || status.starter.phase === 'complete')) interval = 2500
+        let preserved = false
+        if (frame && attachment.current === frame && status.surfaceState === 'awaiting-surface' && visibleFrame(frame.viewer)) {
+          // Give a still-running iframe time to resume on its next command
+          // poll. Replaced renderers and restarted hosts need a fresh frame.
+          disconnectedAt ??= performance.now()
+          if (!current || performance.now() - disconnectedAt >= 4000) {
+            if (unsavedFrame !== frame && canReloadScene(state)) {
+              attachment.current = null
+              retry(status.hostId)
+              return
+            }
+            preserved = !state.pendingCommands && !state.deliveredCommands
+          }
+        } else disconnectedAt = undefined
+        const otherSurface = status.viewerReady && (frame?.incarnation || frame?.waiting) && !current
+        setLive({ ...status, otherSurface, preserved, viewerReady: status.viewerReady && current })
+        if (status.viewerReady && (current || otherSurface) && (!status.starter || status.starter.phase === 'complete')) interval = 2500
       } catch (error) {
         if (!abort.signal.aborted) setLive({ renderState: 'error', error: error.message })
+      } finally {
+        checking = false
       }
       if (!abort.signal.aborted) timer = setTimeout(check, interval)
     }
     void check()
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void check()
+    }, { signal: abort.signal })
     return () => { abort.abort(); clearTimeout(timer) }
-  }, [sessionId, viewerId, retry, attachedHost])
+  }, [sessionId, viewerId, retry, attachment])
 
   const askLabel = nativePreview ? label.previewAsk : label.ask
   const renderFailed = live?.renderState === 'error'
+  const statusLabel = renderFailed ? label.renderError : live?.preserved ? label.preserved : live?.otherSurface ? label.otherSurface
+    : live?.viewerReady ? label.ready : label.rendering
   const starter = live?.starter
   async function submit(action, params) {
     setSending(true)
@@ -202,8 +240,9 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, at
   }
   return <div className="mv-workbench-toolbar">
     <div className="mv-workbench-measure">
-      <span role="status" title={live?.error ?? live?.state?.recoveryFailure?.message ?? live?.state?.lastFailure?.message}>{renderFailed ? label.renderError : live?.viewerReady ? label.ready : label.rendering}</span>
-      {renderFailed && <button type="button" onClick={retry}>{label.retry}</button>}
+      <span role="status" title={live?.error ?? live?.state?.recoveryFailure?.message ?? live?.state?.lastFailure?.message}>{statusLabel}</span>
+      {renderFailed && <button type="button" onClick={() => retry()}>{label.retry}</button>}
+      {live?.preserved && <button type="button" onClick={() => retry(live.hostId)}>{label.reload}</button>}
       <button type="button" aria-expanded={!!selection} disabled={sending || !live?.viewerReady}
         onClick={() => selection ? setSelection(null) : void submit('capture-selection', {})}>{askLabel}</button>
       {!!examples?.length && <details>
@@ -234,9 +273,9 @@ function ViewerToolbar({ sessionId, viewerId, examples, retry, nativePreview, at
   </div>
 }
 
-function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, move, retry, reveal, nativePreview }) {
+function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, move, retry, reveal, nativePreview, ifVacantHost }) {
   const surface = useRef(null)
-  const attachedHost = useRef(null)
+  const attachment = useRef(null)
   const container = useRef(null)
   const mode = useRef(layout === 'pane' && move ? 'fullscreen' : 'inline')
   const moveRef = useRef(move)
@@ -342,13 +381,26 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
             break
           }
           case 'tools/call':
-          case 'resources/read':
-            result = (await workbenchApi(sessionId, viewerId, 'rpc', { token, hostId, method, params }, scope.signal)).result
+          case 'resources/read': {
+            const rpc = { token, hostId, method, params }
+            let response = await workbenchApi(sessionId, viewerId, 'rpc', rpc, scope.signal)
+            if (response.recoveryId && params.name === 'structure.wait_for_viewer_command') {
+              if (scope.signal.aborted || attachment.current?.token !== token || !visibleFrame(viewer)) {
+                throw new Error('The workbench is no longer visible.')
+              }
+              response = await workbenchApi(sessionId, viewerId, 'rpc', { ...rpc, recoveryId: response.recoveryId }, scope.signal)
+            }
+            result = response.result
+            if (!scope.signal.aborted && params.name === 'structure.claim_renderer' && !result.isError) {
+              const claim = params.arguments?.existingOnly ? result.structuredContent?.claim : result.structuredContent
+              if (claim?.rendererIncarnationId) attachment.current = { token, hostId, viewer, incarnation: claim.rendererIncarnationId }
+            }
             if (reveal && params.name === 'structure.acknowledge_renderer_hydrated' && result.structuredContent?.ready) {
               const bounds = viewer.getBoundingClientRect()
               if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) requestAnimationFrame(revealCard)
             }
             break
+          }
           default:
             throw new Error(`Unsupported DSH workbench request ${method}.`)
         }
@@ -376,10 +428,25 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
     window.addEventListener('message', onMessage, { signal: scope.signal })
     window.addEventListener('keydown', handleEscape, { signal: scope.signal })
     window.addEventListener('blur', () => setTimeout(markActive, 0), { signal: scope.signal })
-    void workbenchApi(sessionId, viewerId, 'attach-renderer', { token }, scope.signal).then(async attachment => {
+    // Closing a tab can skip React cleanup. A backgrounded tab, on the
+    // other hand, still owns a usable renderer and must keep its attachment.
+    const detach = () => {
+      void request(`${WORKBENCH_ROUTE}/api`, {
+        method: 'POST', keepalive: true, body: { action: 'detach-renderer', sessionId, viewerId, token },
+      }).catch(() => {})
+    }
+    window.addEventListener('pagehide', detach, { signal: scope.signal })
+    const admission = ifVacantHost ? { token, hostId: ifVacantHost, ifVacant: true } : { token }
+    void workbenchApi(sessionId, viewerId, 'attach-renderer', admission, scope.signal).then(async responseData => {
       if (scope.signal.aborted) return
-      hostId = attachment.hostId
-      attachedHost.current = hostId
+      if (!responseData.ok) {
+        // A second tab arrived between the status check and admission.
+        // Leave its renderer alone and watch for this slot to become free.
+        attachment.current = { token, hostId: responseData.hostId, viewer: shell, waiting: true }
+        return
+      }
+      hostId = responseData.hostId
+      attachment.current = { token, hostId, viewer }
       if (reveal) {
         viewer.addEventListener('load', () => requestAnimationFrame(revealCard), { once: true, signal: scope.signal })
       }
@@ -399,38 +466,38 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
     return () => {
       notify('ui/resource-teardown', {})
       scope.abort()
-      attachedHost.current = null
+      attachment.current = null
       viewer.remove()
-      void request(`${WORKBENCH_ROUTE}/api`, {
-        method: 'POST', keepalive: true, body: { action: 'detach-renderer', sessionId, viewerId, token },
-      }).catch(() => {})
+      detach()
       if (shell.hasAttribute('popover')) shell.hidePopover()
       setMode.current = null
     }
-  }, [frameUrl, sessionId, viewerId, data, reveal, title])
+  }, [frameUrl, sessionId, viewerId, data, reveal, title, ifVacantHost])
 
   return <div className={`mv-workbench-frame mv-workbench-${layout}${fullscreen ? ' mv-workbench-fullscreen' : ''}`} ref={container}>
     {fullscreen && <button type="button" className="mv-workbench-exit" onClick={() => setMode.current?.('inline')}>
       {label.closeFullscreen}
     </button>}
-    <ViewerToolbar sessionId={sessionId} viewerId={viewerId} examples={data.examples} retry={retry} nativePreview={nativePreview} attachedHost={attachedHost} />
-    {moveError && <div className="mv-empty" role="alert">{moveError}</div>}
+    <ViewerToolbar sessionId={sessionId} viewerId={viewerId} examples={data.examples} retry={retry} nativePreview={nativePreview} attachment={attachment} />
+    {moveError && <div className="mv-empty" role="alert">{moveError}
+      {!attachment.current && <button type="button" onClick={() => retry()}>{label.retry}</button>}
+    </div>}
     <ResidueDistance sessionId={sessionId} viewerId={viewerId} lastDistance={data.lastDistance} />
     <div className="mv-workbench-surface" ref={surface} />
   </div>
 }
 
 function WorkbenchFrame({ sessionId, id, layout, title, move, reveal, nativePreview }) {
-  const [retry, setRetry] = useState(0)
-  const retryMount = React.useCallback(() => setRetry(value => value + 1), [])
+  const [retry, setRetry] = useState({})
+  const retryMount = React.useCallback(ifVacantHost => setRetry({ ifVacantHost }), [])
   const frameUrl = workbenchResourceUrl('frame', sessionId, id)
   const state = useWorkbenchData(workbenchResourceUrl('setup', sessionId, id), undefined, retry)
   if (state?.error) return <div className="mv-empty" role="alert">
-    {state.error} <button type="button" onClick={() => setRetry(value => value + 1)}>{label.retry}</button>
+    {state.error} <button type="button" onClick={() => retryMount()}>{label.retry}</button>
   </div>
   if (!state?.data) return <p className="mv-empty" role="status">{label.loading}</p>
   return <FullWorkbench frameUrl={frameUrl} sessionId={sessionId} viewerId={id} data={state.data} layout={layout}
-    title={title} move={move} reveal={reveal} nativePreview={nativePreview} retry={retryMount} />
+    title={title} move={move} reveal={reveal} nativePreview={nativePreview} retry={retryMount} ifVacantHost={retry.ifVacantHost} />
 }
 
 function sessionCards() {
@@ -494,10 +561,7 @@ async function transferWorkbench(sessionId, viewerId, target, navigation) {
     let settled = false
     for (let attempt = 0; attempt < 16; attempt += 1) {
       const { state } = await workbenchApi(sessionId, viewerId, 'status', {})
-      const revision = state.sceneApplied?.sceneRevision
-      const saved = state.durablySaved?.sceneRevision
-      if (!state.pendingCommands && !state.deliveredCommands &&
-          (revision == null || (saved != null && saved >= revision))) {
+      if (canReloadScene(state)) {
         settled = true
         break
       }
