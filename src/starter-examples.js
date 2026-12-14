@@ -7,16 +7,47 @@ const exampleDirectory = new URL('../vendor/structure-viewer/examples/', import.
 const contract = JSON.parse(readFileSync(new URL('starter-examples.json', exampleDirectory), 'utf8'))
 export const starters = new Map(contract.examples.map(example => [example.id, example]))
 
-export async function prepareStarter(root, starter, signal) {
-  const inputs = await Promise.all(starter.sources.map(async source => {
-    const bytes = await readFile(new URL(`${source.accession}.pdb`, exampleDirectory), { signal })
-    const digest = createHash('sha256').update(bytes).digest('hex')
-    const atomCount = bytes.toString('ascii').match(/^(?:ATOM  |HETATM)/gm)?.length ?? 0
-    if (digest !== source.sha256 || bytes.length !== source.byteLength || atomCount !== source.atomCount) {
-      throw new Error(`Bundled source drift for ${source.accession} (expected PDB revision ${source.revision.date}).`)
+async function verifiedInput(source, signal) {
+  const name = `${source.accession}.pdb`
+  const bytes = await readFile(new URL(name, exampleDirectory), { signal })
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  const atomCount = bytes.toString('ascii').match(/^(?:ATOM  |HETATM)/gm)?.length ?? 0
+  if (digest !== source.sha256 || bytes.length !== source.byteLength || atomCount !== source.atomCount) {
+    throw new Error(`Bundled source drift for ${source.accession} (expected PDB revision ${source.revision.date}).`)
+  }
+  return { name, bytes }
+}
+
+export function bundledGfp(signal) {
+  const source = starters.get('gfp-publication-image').sources.find(item => item.accession === '1EMA')
+  return verifiedInput(source, signal)
+}
+
+// Keep large contact tables and transforms out of status polling. Use the
+// structured result for numbers, leaving the original text for inspection.
+export function starterHighlights(results) {
+  const metrics = {}
+  for (const { tool, data } of results) {
+    if (!data) continue
+    if (tool === 'structure.analyze' && data.kind === 'contacts' && Number.isInteger(data.resultCount)) {
+      metrics.contacts = data.resultCount
+    } else if (tool === 'structure.analyze' && data.kind === 'buried_area') {
+      const area = data.rows?.[0]?.interfaceAreaSquareAngstrom
+      if (Number.isFinite(area)) metrics.interfaceArea = area
+    } else if (tool === 'structure.align_structures') {
+      for (const key of ['alignedCount', 'rmsd', 'tmScoreMobile', 'tmScoreReference']) {
+        if (Number.isFinite(data[key])) metrics[key] = data[key]
+      }
+    } else if (tool === 'structure.render_image' && data.status === 'completed' &&
+        data.mediaType === 'image/png' && typeof data.artifactPath === 'string') {
+      metrics.image = data.artifactPath
     }
-    return { name: `${source.accession}.pdb`, bytes }
-  }))
+  }
+  return metrics
+}
+
+export async function prepareStarter(root, starter, signal) {
+  const inputs = await Promise.all(starter.sources.map(source => verifiedInput(source, signal)))
   const base = join(root, 'structure-viewer-examples')
   await mkdir(base, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
   if (!(await lstat(base)).isDirectory() || await realpath(base) !== base) {

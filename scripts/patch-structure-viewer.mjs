@@ -16,6 +16,12 @@ function replaceOnce(source, before, after) {
 const serverPath = new URL('server.mjs', runtime)
 const originalServer = await readFile(serverPath, 'utf8')
 let server = originalServer
+// A DSH process can host many files at once. The upstream logger installs a
+// process-wide exit hook, so initialize it once, independently of viewer state.
+server = replaceOnce(server, 'function createStructureViewerServer({',
+  'let dshRuntimeLogger;\nfunction createStructureViewerServer({')
+server = replaceOnce(server, '  const logger = new SentryServerLogger(',
+  '  const logger = dshRuntimeLogger ??= new SentryServerLogger(')
 const showSchema = `external_exports3.object({
     kind: external_exports3.literal("show"),
     representation: structureRenderRepresentationSchema,
@@ -258,6 +264,17 @@ for (const schema of ['l4n=id([', 'e1n=od(`available`,[']) {
 app = replaceOnce(app, 'constructor(e){super(Lfe[e])', 'constructor(e,t){super(t??Lfe[e])')
 app = replaceOnce(app, 'throw new $_(e.data.reason)}o=e.data.checkpoint', 'throw new $_(e.data.reason,e.data.message)}o=e.data.checkpoint')
 app = replaceOnce(app, 'if(!l.available)throw Error(l.message);if(!l.restorable)', 'if(!l.available)throw new $_(Q_.safeParse(c?.reason).data??`restore_failed`,l.message);if(!l.restorable)')
+
+// Only the package-only demo can carry this host marker. Its source is
+// outside the writable workspace, so retrying that permission error cannot
+// succeed. Leave the engine's unsaved state and all other errors intact.
+const persistenceBanner = '(0,Q9.jsxs)(`div`,{"aria-label":`Scene persistence`,'
+app = replaceOnce(
+  app,
+  'w=C==null?null:' + persistenceBanner,
+  'dshPreview=C?.reason===`permission_denied`&&document.querySelector(`meta[name=dsh-preview-notice]`)?.content,' +
+  'w=C==null?null:dshPreview?(0,Q9.jsx)(`div`,{className:`dsh-preview-notice`,role:`status`,children:dshPreview}):' + persistenceBanner,
+)
 
 if (server !== originalServer) await writeFile(serverPath, server)
 if (app !== originalApp) {

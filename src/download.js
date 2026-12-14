@@ -1,8 +1,9 @@
 import { lookup } from 'node:dns/promises'
 import { request } from 'node:https'
 import { BlockList, isIP } from 'node:net'
+import { MAX_STRUCTURE_BYTES } from './workbench-contract.js'
 
-export const MAX_STRUCTURE_BYTES = 40 * 1024 * 1024
+export { MAX_STRUCTURE_BYTES }
 
 const reserved = new BlockList()
 for (const [network, bits] of [

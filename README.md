@@ -8,9 +8,10 @@ Open, inspect, compare, and analyze molecular structures from a DeepSeek Harness
 
 Ask the agent to open a PDB or mmCIF file in the molecular workbench, or click a recognized structure in the workspace file browser. The workbench also accepts RCSB PDB IDs, public HTTPS structure files, inline PDB/mmCIF text, and three bundled starter workflows.
 
-- Pick atoms, residues, chains, or sequences, create named selections, and inspect their exact identities. Turn on **Closest heavy-atom distance** and click two residues in the same loaded structure to measure their nearest non-hydrogen atoms. The agent can read the result when asked about the user's last measurement. The Measurements inspector provides atom-based distance, angle, and dihedral measurements and geometry guides.
-- Use **Ask about this preview selection** in a file preview or **Ask about selection** on a chat workbench. The form shows the captured file and selection. The question carries the originating viewer ID, scene and geometry revisions, and the selection captured when the form opened.
-- Use **Open viewer** to move the workbench into the DSH right sidebar and **Return to chat** to restore it inline. The workbench keeps its ID and restores the saved scene after the renderer mounts. The toolbar shows when rendering is ready.
+- **View the structure.** Drag to rotate and scroll to zoom. The header shows the structure name and render status. Use **Enter full screen** to see the sequence and controls while keeping the camera and selection. **Open in sidebar** and **Return to chat** restore the saved scene under the same workbench ID. Collapsing a card with unsaved changes requires confirmation.
+- **Measure.** Choose **Measure** and pick two different residues in the same structure. A single selected residue counts as the first endpoint. Use **Start over** to replace it. The result shows the closest heavy atoms and their distance in Å. Use **Measure again** for a new pair. The Measurements inspector also supports atom-based distance, angle and dihedral measurements and geometry guides.
+- **Ask about selection.** Pick a selection or start typing first. The form captures the first available selection. Expand the file and atom count for details. Further picks only replace the captured selection when you choose **Refresh selection**. Press `Ctrl/⌘ + Enter` or click **Send to chat** to send the question, selection, originating viewer ID and revisions. `Esc` closes the form before leaving full screen. The draft text stays in the open workbench.
+- **Compact layouts.** Some labels shorten in narrow cards and sidebars. Hover over an icon for its full name. The toolbar follows the light or dark theme while the model keeps its own scene colors and background.
 - Load and align named objects, operate on assemblies and models, derive structures, and query atoms and residues. Inspect contacts, clashes, hydrogen bonds, RMSD, SASA, buried area, density, trajectories, validation and quality annotations, assembly symmetry, and public motif matches.
 - Edit representations, lighting, clipping, camera, ribbons, annotations, and animation. Use scene snapshots, undo and redo, and source-checked project save and restore. Export images, MP4, scenes, selected coordinates, split-model archives, visible geometry, and analysis CSV with provenance.
 
@@ -47,7 +48,7 @@ or pass a revision to reject changes made since your read.
 
 ## Starter examples
 
-In a writable DSH conversation, select **Starter examples** in the workbench toolbar or ask the agent to open a starter by its ID. The example uses pinned PDB files from the package and runs after the workbench renders.
+In a writable DSH conversation, open **Starter examples** in the workbench toolbar. Selecting an entry sends a request to the current chat. You can also ask the agent to open a starter by its ID. The example uses pinned PDB files from the package and runs after the workbench renders. The result bar shows key metrics. Expand it to check the original analysis summaries. Once image export finishes, choose **View image** to open the PNG in the DSH sidebar.
 
 | Example ID | Result |
 | --- | --- |
@@ -55,32 +56,34 @@ In a writable DSH conversation, select **Starter examples** in the workbench too
 | `adenylate-kinase-open-closed` | 4AKE and 1AKE alignment with matched residue count, RMSD, TM-scores, and the superposed structures. |
 | `gfp-publication-image` | Annotated 1EMA GFP chromophore, 1600 × 1200 PNG and a render provenance sidecar. |
 
-Inputs and any exported files are in the workspace under `structure-viewer-examples/`. The `gfp-1ema` ID opens the basic GFP structure.
+Inputs and any exported files are in the workspace under `structure-viewer-examples/`. The `gfp-1ema` ID opens the basic GFP structure. In a writable workspace, new GFP workbenches use a verified copy of 1EMA in `.dsh-molecular-sources/` to support scene checkpoints. A legacy package-only GFP card in a writable workspace also uses a verified copy on reopening if it has no saved scene or active renderer. It keeps the same workbench ID. Read-only sessions open the bundled example in **Preview only** mode without scene autosave. Moving this preview requires confirmation because it resets the view. Full screen preserves the current selection and camera.
 
 ## Data and recovery
 
-The Host confines workbench file operations to the current DSH workspace. Use **Import structures** beside the DSH composer to select local structure files from another folder. It copies the selected files into the workspace and shows their relative paths for `open` and `structure.add_structure`. Each input can be up to 40 MiB. Use a writable workspace to import an accession, HTTPS download, or inline coordinates. The imported copy is recorded in `.dsh-molecular-sources/` so the scene can reopen. Local files can be opened in read-only conversations. Exports are separate workspace files. Source files remain intact. Saved export and render sidecars identify DSH Molecular Viewer and the upstream OpenAI Codex Molecular Structure Viewer 0.1.96 runtime. Coordinate exports also carry the attribution in their own metadata.
+The Host confines workbench file operations to the current DSH workspace. Choose **Import** beside the DSH composer or drop local files onto the button. The import list shows per-file progress and errors for batches of files up to 40 MiB each. **Preview** opens a file in the sidebar. Copy individual paths or choose **Copy all paths** to use the workspace-relative paths with `open` and `structure.add_structure`. **Clear list** keeps the files in the workspace.
+
+Use a writable workspace to import an accession, HTTPS download, or inline coordinates. The imported copy is recorded in `.dsh-molecular-sources/` so the scene can reopen. Local files can be opened in read-only conversations. Exports are separate workspace files. Source files remain intact. Saved export and render sidecars identify DSH Molecular Viewer and the upstream OpenAI Codex Molecular Structure Viewer 0.1.96 runtime. Coordinate exports also carry the attribution in their own metadata.
 
 The workbench keeps private recovery checkpoints in the local DSH cache. Reopening a card validates the source and dependencies. CIF and mmCIF files can start with comment lines, including the terms-of-use header in AlphaFold 3 output. Switch back to the original conversation to restore its saved scene. If a dependency is missing, changed, or has an unsupported format, the recovery message identifies the problem. The agent can read it with `molecular_workbench` → `status`. Save a structure project for long-term, portable recovery. Public density and annotations require their associated sources. Video encoding and performance depend on the browser and local hardware.
 
 ## Install
 
-Plugin **v0.2.6** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
+Plugin **v0.2.7** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
 
-Replace `/path/to/` in the commands below with the directory containing the v0.2.6 installation archive. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing.
+Replace `/path/to/` in the commands below with the directory containing the v0.2.7 installation archive. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing.
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.6.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.7.tgz
 ```
 
 Restart Desktop after installation. For the Web interface, install into its own profile.
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.6.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.7.tgz
 ```
 
-To check the installation, open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Leave the card open for 90 seconds and repeat the command without dragging the structure. Move it to the sidebar with **Open viewer**, select **Return to chat**, and repeat the command. To check recovery, change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation. In a writable workspace, **Import structures** can verify local file uploads.
+To check the installation, open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Leave the card open for 90 seconds and repeat the command without dragging the structure. Move it to the sidebar with **Open in sidebar**, select **Return to chat**, and repeat the command. To check recovery, change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation. In a writable workspace, **Import** can verify local file uploads.
 
 ## Development and licensing
 
-Run `npm ci`, `npm run check`, and `npm run build` to build the Host and browser bundles. Run `npm test` for the renderer and scene recovery regression tests. The Mol* runtime is pinned under [vendor/structure-viewer](vendor/structure-viewer/SOURCE.md), with its accompanying MIT license and third-party notices. The [supplemental notices](vendor/structure-viewer/licenses/README.md) include instructions for obtaining the Mediabunny 1.44.2 source code and the full react-remove-scroll-bar MIT notice.
+Run `npm ci`, `npm run check`, and `npm run build` to build the Host and browser bundles. Run `npm test` for interaction, import, renderer and scene recovery regression tests. The Mol* runtime is pinned under [vendor/structure-viewer](vendor/structure-viewer/SOURCE.md), with its accompanying MIT license and third-party notices. The [supplemental notices](vendor/structure-viewer/licenses/README.md) include instructions for obtaining the Mediabunny 1.44.2 source code and the full react-remove-scroll-bar MIT notice.

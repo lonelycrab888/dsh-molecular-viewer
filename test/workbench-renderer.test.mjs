@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -8,9 +8,17 @@ import { WorkbenchRenderers } from '../src/workbench-renderers.js'
 import { registerWorkbench } from '../src/workbench.js'
 import { canReloadScene, WORKBENCH_ROUTE } from '../src/workbench-contract.js'
 
+// These tests use isolated workspaces and need no external logging.
+const previousLogging = process.env.ROSALIND_SENTRY_ENABLED
+process.env.ROSALIND_SENTRY_ENABLED = '0'
+test.after(() => {
+  if (previousLogging === undefined) delete process.env.ROSALIND_SENTRY_ENABLED
+  else process.env.ROSALIND_SENTRY_ENABLED = previousLogging
+})
+
 // Exercise the registered tool, HTTP handlers, and bundled MCP server. The test
 // supplies only the DSH services and the renderer side of the command protocol.
-async function createHost(t, { localFile = false } = {}) {
+async function createHost(t, { localFile = false, mode = 'read-only' } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'molecular-workbench-'))
   const originalHome = process.env.DSH_HOME
   process.env.DSH_HOME = workspace
@@ -23,6 +31,7 @@ async function createHost(t, { localFile = false } = {}) {
     registerWorkbench({
       tools: { register(value) { tool = value } },
       workingDirectory: { ensure: () => workspace },
+      sandboxPolicy: { resolve: () => ({ mode }) },
       agents: { get: () => agent },
       effect: cb => cleanup.push(cb()),
       systemPrompt: { section: () => () => {} },
@@ -63,6 +72,13 @@ async function createHost(t, { localFile = false } = {}) {
       body: JSON.stringify({ action, ...address, ...fields }),
     }))
     return response.json()
+  }
+  function upload(name, contents) {
+    const path = WORKBENCH_ROUTE + '/import'
+    const params = new URLSearchParams({ sessionId: agent.id, name })
+    return routes.get(path)(new Request('http://localhost' + path + '?' + params, {
+      method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: contents,
+    }))
   }
   const setup = await (await resource('setup')).json()
   const sessionId = setup.result.structuredContent.viewerSessionId
@@ -115,7 +131,8 @@ async function createHost(t, { localFile = false } = {}) {
   }
 
   const owner = createHash('sha256').update(agent.id).digest('hex')
-  const engineDirectory = join(workspace, 'cache', 'dsh-molecular-workbench', owner, viewerId, 'engine')
+  const directory = join(workspace, 'cache', 'dsh-molecular-workbench', owner, viewerId)
+  const engineDirectory = join(directory, 'engine')
   async function expireResource() {
     const file = setup.result._meta['openai/viewerFile'].primaryFile
     await stopHost()
@@ -124,8 +141,82 @@ async function createHost(t, { localFile = false } = {}) {
     startHost()
   }
   return { execute, viewerId, api, status, attach, mount, presentationToken, startHost, stopHost, checkCommand,
-    resource, setup, expireResource, openIntentId }
+    resource, setup, expireResource, openIntentId, workspace, upload, directory, allowWrite: () => { mode = 'workspace-write' } }
 }
+
+test('a writable GFP workbench stages one verified file and reuses it without leaking the workspace path', async t => {
+  const { workspace, setup, execute, viewerId } = await createHost(t, { mode: 'workspace-write' })
+  const base = join(workspace, '.dsh-molecular-sources')
+  const directories = await readdir(base)
+  assert.equal(directories.length, 1)
+  const expected = await readFile(new URL('../vendor/structure-viewer/examples/1EMA.pdb', import.meta.url))
+  assert.deepEqual(await readFile(join(base, directories[0], '1EMA.pdb')), expected)
+  assert.equal(setup.title, 'Green fluorescent protein (1EMA)')
+  assert.equal('path' in setup.args, false)
+  assert.equal('exampleId' in setup.args, false)
+  const replay = await execute({ action: 'open', exampleId: 'gfp-1ema' })
+  assert.equal(replay.data.viewerId, viewerId)
+  assert.deepEqual(await readdir(base), directories)
+})
+
+test('read-only sessions use the bundled GFP example and reject imports and starter requests', async t => {
+  const { workspace, setup, upload, api } = await createHost(t)
+  assert.equal(setup.args.exampleId, 'gfp-1ema')
+  assert.equal((await api('status')).temporary, true)
+  const response = await upload('sample.pdb', 'ATOM  ')
+  assert.equal(response.status, 400)
+  const result = await response.json()
+  assert.match(result.error, /read-only/)
+  assert.equal(result.code, 'workspace_read_only')
+  assert.equal((await api('launch-example', { exampleId: 'gfp-publication-image' })).code, 'workspace_read_only')
+  assert.equal((await api('ask-selection', { selectionId: randomUUID(), question: 'Which residue?' })).code, 'selection_expired')
+  assert.ok(!(await readdir(workspace)).includes('.dsh-molecular-sources'))
+})
+
+test('upgrading a package-only GFP stages once and keeps the viewer ID and original open intent', async t => {
+  const { workspace, setup, resource, stopHost, startHost, execute, openIntentId, viewerId, allowWrite } = await createHost(t)
+  await stopHost()
+  allowWrite()
+  startHost()
+  const load = async () => (await resource('setup')).json()
+  const [first, second] = await Promise.all([load(), load()])
+  assert.equal(first.args.exampleId, undefined)
+  assert.ok(!('path' in first.args))
+  assert.notEqual(first.result.structuredContent.viewerSessionId, setup.result.structuredContent.viewerSessionId)
+  assert.deepEqual(second.args, first.args)
+  const replay = await execute({ action: 'open', exampleId: 'gfp-1ema', openIntentId })
+  assert.equal(replay.data.viewerId, viewerId)
+  await stopHost()
+  startHost()
+  assert.deepEqual((await load()).args, first.args)
+  assert.equal((await readdir(join(workspace, '.dsh-molecular-sources'))).length, 1)
+})
+
+test('a legacy saved scene is never replaced when write access becomes available', async t => {
+  const { workspace, directory, resource, stopHost, startHost, setup, allowWrite } = await createHost(t)
+  await stopHost()
+  const checkpoints = join(directory, 'live-project-checkpoints-v1')
+  await mkdir(checkpoints, { recursive: true })
+  await writeFile(join(checkpoints, 'existing.json'), '{}')
+  allowWrite()
+  startHost()
+  const current = await (await resource('setup')).json()
+  assert.deepEqual(current.args, setup.args)
+  assert.ok(!(await readdir(workspace)).includes('.dsh-molecular-sources'))
+})
+
+test('import failures leave a later valid structure available under a workspace-relative path', async t => {
+  const { workspace, upload } = await createHost(t, { mode: 'workspace-write', localFile: true })
+  assert.equal((await upload('unsupported.txt', 'ATOMS')).status, 400)
+  assert.equal((await upload('empty.pdb', '')).status, 400)
+  const bytes = await readFile(join(workspace, '1EMA.pdb'))
+  const uploaded = await upload('green test.PDB', bytes)
+  assert.equal(uploaded.status, 200)
+  const { source } = await uploaded.json()
+  assert.match(source.replaceAll('\\', '/'), /^\.dsh-molecular-sources\/source-[A-Za-z0-9]+\/green_test\.PDB$/)
+  assert.deepEqual(await readFile(join(workspace, source)), bytes)
+  assert.equal((await readdir(join(workspace, '.dsh-molecular-sources'))).length, 1)
+})
 
 test('an expired bundled example is reverified once on upgrade without changing the workbench ID', async t => {
   const { viewerId, execute, setup, resource, expireResource, startHost, stopHost, openIntentId } = await createHost(t)
@@ -149,7 +240,7 @@ test('an expired bundled example is reverified once on upgrade without changing 
 })
 
 test('a workspace file named 1EMA.pdb never falls back to the bundled example', async t => {
-  const { setup, resource, expireResource, api, attach } = await createHost(t, { localFile: true })
+  const { setup, resource, expireResource, api, attach } = await createHost(t, { localFile: true, mode: 'workspace-write' })
   await expireResource()
   const restored = await (await resource('setup')).json()
   assert.deepEqual(restored.result, setup.result)

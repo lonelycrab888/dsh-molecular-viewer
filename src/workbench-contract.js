@@ -3,6 +3,7 @@ export const WORKBENCH_TOOL = 'molecular_workbench'
 export const WORKBENCH_ROUTE = '/api/dsh-molecular-viewer/workbench'
 export const WORKBENCH_TAB = 'dsh-molecular-workbench'
 export const WORKBENCH_PREVIEW = 'dsh-molecular-viewer/molstar'
+export const MAX_STRUCTURE_BYTES = 40 * 1024 * 1024
 
 export const STRUCTURE_EXTENSIONS = [
   'pdb', 'cif', 'mmcif', 'mol', 'sdf', 'mol2', 'pqr', 'pdbqt', 'gro', 'xyz',

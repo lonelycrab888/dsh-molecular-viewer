@@ -116212,6 +116212,7 @@ function getStructureViewerStateDirectory({
     "opened-files-v1"
   );
 }
+let dshRuntimeLogger;
 function createStructureViewerServer({
   bundledExamplesDirectory = structureViewerBundledExamplesDirectory(),
   creationTimeoutMs,
@@ -116238,7 +116239,7 @@ function createStructureViewerServer({
     },
     { capabilities: { experimental: { [CODEX_SANDBOX_STATE_META_KEY]: {} } } }
   );
-  const logger = new SentryServerLogger(
+  const logger = dshRuntimeLogger ??= new SentryServerLogger(
     "structure-viewer",
     STRUCTURE_VIEWER_RUNTIME.appVersion
   );

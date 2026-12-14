@@ -21,6 +21,7 @@ const bundles = await Promise.all([
     external: ['react', 'react/jsx-runtime'],
     format: 'cjs',
     platform: 'browser',
+    loader: { '.css': 'text' },
     target: 'es2022',
     jsx: 'automatic',
     minify: true,

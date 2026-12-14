@@ -8,7 +8,8 @@ import { downloadStructureBytes, MAX_STRUCTURE_BYTES } from './download.js'
 import { connectWorkbench } from './workbench-engine.js'
 import { WorkbenchRenderers } from './workbench-renderers.js'
 import { guideTopics, workbenchGuidance, workbenchGuide } from './workbench-guidance.js'
-import { prepareStarter, runStarter, starters } from './starter-examples.js'
+import { bundledGfp, prepareStarter, runStarter, starterHighlights, starters } from './starter-examples.js'
+import { selectionLabel } from './viewer-interaction.js'
 import { PLUGIN_ID, STRUCTURE_EXTENSIONS, WORKBENCH_ROUTE, WORKBENCH_TOOL, workbenchId } from './workbench-contract.js'
 
 const workbenchActions = new Set(['open', 'viewers', 'status', 'wait', 'context', 'operations', 'help', 'run', 'examples', 'guide'])
@@ -101,6 +102,11 @@ async function stageStructure(root, name, bytes, signal) {
     await rm(directory, { recursive: true, force: true })
     throw error
   }
+}
+
+async function stageDemo(root, signal) {
+  const { name, bytes } = await bundledGfp(signal)
+  return stageStructure(root, name, bytes, signal)
 }
 
 function scene(record, turn) {
@@ -416,7 +422,7 @@ export function registerWorkbench(ctx, turns) {
       const record = {
         id, owner, root, openedAt: Date.now(), ...issued, args, previewAddress,
         sourceKey: input.sourceKey, starterId: input.starterId, cardTurn: input.cardTurn,
-        title: starters.get(input.starterId)?.title ?? (path ? basename(path) : 'Green fluorescent protein (1EMA)'),
+        title: starters.get(input.starterId)?.title ?? (input.exampleId === 'gfp-1ema' ? 'Green fluorescent protein (1EMA)' : basename(path)),
         placement: input.placement ?? 'inline',
       }
       await writePrivateJson(directory, 'viewer.json', record)
@@ -432,41 +438,74 @@ export function registerWorkbench(ctx, turns) {
     }
   }
 
+  // A legacy package-only 1EMA presentation cannot checkpoint a source
+  // outside the workspace. Never replace a saved or currently active scene.
+  async function stageLegacyDemo(record) {
+    const agent = ctx.agents.get(record.owner)
+    if (agent?.id !== record.owner || !canStageDemo(agent)) return
+    const root = await resolveRoot(agent).catch(() => undefined)
+    if (root !== record.root || renderers.hasSurface(record.id)) return
+    return stageDemo(record.root)
+  }
+
   // Reinstalling the plugin can replace its bundled 1EMA file even at the
-  // same path. Let the engine verify the packaged example again. Never
-  // rebind a workspace file, a preview or an already mounted viewer.
+  // same path. Never rebind a workspace file or a native file preview.
   function setupRecord(record, directory) {
     if (record.args.exampleId !== 'gfp-1ema' || record.args.path || record.previewAddress) return record
     const pending = exampleChecks.get(record.id)
     if (pending) return pending
     const check = (async () => {
+      const checkpoints = await readdir(join(directory, 'live-project-checkpoints-v1')).catch(error =>
+        error.code === 'ENOENT' ? [] : null)
+      if (checkpoints?.length !== 0 || renderers.hasSurface(record.id)) return record
       const engine = await engineFor(directory, record.root)
       const uri = record.presentation._meta['openai/viewerFile'].primaryFile.uri
+      // If the old workspace is unavailable, keep the bundled presentation.
+      const prepared = await stageLegacyDemo(record).catch(error => {
+        if (!['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOSPC'].includes(error.code)) throw error
+      })
+      if (!prepared) {
+        try {
+          await engine.request('resources/read', { uri })
+          return record
+        } catch (error) {
+          if (!errorText(error).includes('[STRUCTURE_VIEWER_CHAT_RESOURCE_UNAVAILABLE]') ||
+              renderers.hasSurface(record.id)) throw error
+        }
+      }
+      let committed = false
       try {
-        await engine.request('resources/read', { uri })
-        return record
-      } catch (error) {
-        if (!errorText(error).includes('[STRUCTURE_VIEWER_CHAT_RESOURCE_UNAVAILABLE]') ||
-            renderers.hasSurface(record.id)) throw error
+        const source = prepared ? { path: await sourcePath(record.root, prepared.file) } : { exampleId: 'gfp-1ema' }
+        const args = { ...source, openIntentId: randomUUID() }
+        const issued = await issuePresentation(engine, { ...args, reopen: true })
+        const { record: current } = await getRecord(record.owner, record.id)
+        if (current.sessionId !== record.sessionId || renderers.hasSurface(record.id)) return current
+        const refreshed = {
+          ...current, ...issued, args, sourceKey: current.sourceKey ?? JSON.stringify(['example', 'gfp-1ema']),
+          openIntentAliases: [...(current.openIntentAliases ?? []), current.args.openIntentId],
+        }
+        await writePrivateJson(directory, 'viewer.json', refreshed)
+        committed = true
+        return refreshed
+      } finally {
+        if (prepared && !committed) await rm(prepared.directory, { recursive: true, force: true })
       }
-      const args = { exampleId: 'gfp-1ema', openIntentId: randomUUID() }
-      const issued = await issuePresentation(engine, { ...args, reopen: true })
-      const { record: current } = await getRecord(record.owner, record.id)
-      if (current.sessionId !== record.sessionId || renderers.hasSurface(record.id)) return current
-      const refreshed = {
-        ...current, ...issued, args, openIntentAliases: [...(current.openIntentAliases ?? []), current.args.openIntentId],
-      }
-      await writePrivateJson(directory, 'viewer.json', refreshed)
-      return refreshed
     })()
     exampleChecks.set(record.id, check)
     check.catch(() => exampleChecks.delete(record.id))
     return check
   }
 
+  function canStageDemo(agent) {
+    const mode = ctx.sandboxPolicy?.resolve({ session: agent.session })?.mode
+    return !!mode && mode !== 'read-only'
+  }
+
   function requireWorkspaceWrite(agent) {
     const policy = ctx.sandboxPolicy.resolve({ session: agent.session })
-    if (policy.mode === 'read-only') throw new Error('The DSH session is read-only. This operation writes a workspace artifact.')
+    if (policy.mode === 'read-only') {
+      throw Object.assign(new Error('The DSH session is read-only. This operation writes a workspace artifact.'), { code: 'workspace_read_only' })
+    }
   }
 
   async function prepareSource(root, args) {
@@ -492,11 +531,15 @@ export function registerWorkbench(ctx, turns) {
 
   async function createAgentWorkbench(agent, root, args, source, turn, signal) {
     const input = { ...args, path: source.path, sourceKey: source.key, cardTurn: turn }
-    if (!source.imported && !source.starter) return openWorkbench(agent.id, root, input, signal)
+    // The renderer can only checkpoint files inside its owning workspace.
+    // Keep the bundled read-only presentation for sessions without write access.
+    const copyDemo = args.exampleId === 'gfp-1ema' && canStageDemo(agent)
+    if (!source.imported && !source.starter && !copyDemo) return openWorkbench(agent.id, root, input, signal)
     requireWorkspaceWrite(agent)
-    const prepared = source.starter
-      ? await prepareStarter(root, source.starter, signal)
-      : await importStructure(root, source.imported, signal)
+    let prepared
+    if (copyDemo) prepared = await stageDemo(root, signal)
+    else if (source.starter) prepared = await prepareStarter(root, source.starter, signal)
+    else prepared = await importStructure(root, source.imported, signal)
     try {
       return await openWorkbench(agent.id, root, {
         ...input, path: await sourcePath(root, prepared.path ?? prepared.file), starterId: source.starter?.id,
@@ -669,7 +712,7 @@ export function registerWorkbench(ctx, turns) {
     const context = result.structuredContent
     if (result.isError || !context) throw new Error(publicResult('context', result).summary)
     const selected = context.sections?.selection?.selected
-    if (!selected?.atomCount) throw new Error('Select a residue, chain, or atom in this workbench first.')
+    if (!selected?.atomCount) return { selectionId: null }
     const exact = Array.isArray(selected.atomIds) && selected.atomIds.length === selected.atomCount && !selected.atomIdsTruncated
     const source = record.args.path ? relative(record.root, record.args.path) : record.args.exampleId
     const snapshot = {
@@ -688,7 +731,10 @@ export function registerWorkbench(ctx, turns) {
     if (selectionDrafts.size >= MAX_SELECTION_DRAFTS) selectionDrafts.delete(selectionDrafts.keys().next().value)
     const selectionId = randomUUID()
     selectionDrafts.set(selectionId, { owner: record.owner, snapshot, expires: now + SELECTION_DRAFT_TTL_MS })
-    return { selectionId, structure: record.title, source, summary: selected.summary }
+    return {
+      selectionId, structure: record.title, source, summary: selected.summary,
+      label: selectionLabel(selected.expression), atomCount: selected.atomCount,
+    }
   }
 
   async function askAboutSelection(record, selectionId, question, signal) {
@@ -701,7 +747,7 @@ export function registerWorkbench(ctx, turns) {
     }
     const draft = selectionDrafts.get(selectionId)
     if (!draft || draft.owner !== record.owner || draft.snapshot.viewerId !== record.id || draft.expires <= Date.now()) {
-      throw new Error('This selection draft is unavailable. Capture the selection again.')
+      throw Object.assign(new Error('This selection draft is unavailable. Capture the selection again.'), { code: 'selection_expired' })
     }
     signal?.throwIfAborted()
     selectionDrafts.delete(selectionId)
@@ -899,7 +945,8 @@ export function registerWorkbench(ctx, turns) {
           if (action === 'setup') {
             const setup = await setupRecord(record, directory)
             const { path, ...publicArgs } = setup.args
-            return json({ args: publicArgs, result: setup.presentation, lastDistance: (await readLastDistance(directory))?.measurement,
+            return json({ args: publicArgs, result: setup.presentation, title: setup.title, starterId: setup.starterId,
+              lastDistance: (await readLastDistance(directory))?.measurement,
               examples: [...starters.values()].map(({ id, title }) => ({ id, title })) })
           }
           if (action === 'frame') {
@@ -956,7 +1003,7 @@ export function registerWorkbench(ctx, turns) {
           const { file } = await stageStructure(root, name, Buffer.concat(chunks, size), request.signal)
           return json({ source: relative(root, file) })
         }
-        return upload().catch(error => json({ error: errorText(error) }, 400))
+        return upload().catch(error => json({ error: errorText(error), code: error.code }, 400))
       },
     })
     const disposeApi = ctx.connection.fetch.register({
@@ -976,7 +1023,7 @@ export function registerWorkbench(ctx, turns) {
           if (action === 'placement') {
             if (placement !== 'inline' && placement !== 'sidebar') throw new Error('Unknown workbench placement.')
             await writePrivateJson(directory, 'placement.json', { placement })
-            return json({ ok: true })
+            return json({ ok: true, previous: record.placement })
           }
           if (action === 'detach-renderer') {
             renderers.detach(record.id, token)
@@ -993,10 +1040,12 @@ export function registerWorkbench(ctx, turns) {
             const state = await readViewerStatus(engine, record, request.signal)
             const starter = record.starterId ? await maybeStartExample(engine, record, directory, state) : undefined
             const publicStarter = starter?.phase === 'complete' ? {
-              phase: 'complete', results: starter.results.map(({ tool, summary }) => ({ tool, summary })),
+              phase: 'complete', metrics: starterHighlights(starter.results),
+              results: starter.results.map(({ tool, summary }) => ({ tool, summary })),
             } : starter
             const { viewerReady, mountState, renderState, surfaceState } = state
-            return json({ hostId: hostInstanceId, state, viewerReady, mountState, renderState, surfaceState, starter: publicStarter })
+            return json({ hostId: hostInstanceId, state, viewerReady, mountState, renderState, surfaceState,
+              temporary: record.args.exampleId === 'gfp-1ema', starter: publicStarter })
           }
           if (action === 'launch-example') {
             const starter = starters.get(exampleId)
@@ -1004,6 +1053,7 @@ export function registerWorkbench(ctx, turns) {
             if (!starter || !agent || await resolveRoot(agent, request.signal) !== record.root) {
               throw new Error('Open the owning DSH conversation before starting a packaged example.')
             }
+            requireWorkspaceWrite(agent)
             request.signal.throwIfAborted()
             agent.followup({ id: randomUUID(), role: 'user', source: { kind: 'user' },
               content: [{ type: 'text', text: `${starter.prompt}\n\nRun the packaged DSH starter with molecular_workbench action "open" and exampleId "${starter.id}". The workbench runs the example after mounting.` }] })
@@ -1046,7 +1096,7 @@ export function registerWorkbench(ctx, turns) {
           }
           return json({ error: 'Unknown molecular workbench renderer operation.' }, 400)
         }
-        return run().catch(error => json({ error: errorText(error) }, 400))
+        return run().catch(error => json({ error: errorText(error), code: error.code }, 400))
       },
     })
     return async () => {

@@ -13,7 +13,10 @@ RCSB PDB under CC0 1.0.
 The DSH adapter lives outside this directory. The build script
 `scripts/patch-structure-viewer.mjs` patches `dist/server.mjs` to support
 atomic batches of show actions, attribute saved exports and renders, and restore
-CIF files with leading comments. The server and viewer patches preserve the reason
+CIF files with leading comments. Multiple workbenches in the same DSH host
+share one runtime logger and its process exit hook. The server and viewer patches preserve the reason
 a scene could not be restored.
 It patches `dist/views/viewer.bundle` to identify DSH and the upstream runtime in
-PDB, mmCIF, and BinaryCIF coordinate exports.
+PDB, mmCIF, and BinaryCIF coordinate exports. When the host identifies a
+package-only preview, the viewer explains why the source cannot be saved
+instead of offering to retry the same permission error.

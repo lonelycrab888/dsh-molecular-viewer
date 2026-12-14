@@ -1,6 +1,6 @@
 {
   "name": "dsh-molecular-viewer",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "A live 3D molecular structure viewer for DeepSeek Harness, controlled by the agent and the user.",
   "repository": {
     "type": "git",
@@ -49,7 +49,7 @@
   "scripts": {
     "test": "node --test",
     "build": "node scripts/build.mjs",
-    "check": "node --check src/index.js && node --check src/download.js && node --check src/transcript.js && node --check src/workbench.js && node --check src/starter-examples.js && node --check src/workbench-engine.js && node --check src/workbench-renderers.js && node --check src/workbench-contract.js && node --check src/workbench-guidance.js && node --check scripts/patch-structure-viewer.mjs"
+    "check": "node --check src/index.js && node --check src/download.js && node --check src/transcript.js && node --check src/workbench.js && node --check src/starter-examples.js && node --check src/workbench-engine.js && node --check src/workbench-renderers.js && node --check src/workbench-contract.js && node --check src/workbench-request.js && node --check src/viewer-interaction.js && node --check src/workbench-guidance.js && node --check scripts/patch-structure-viewer.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2"
