@@ -66,24 +66,37 @@ Use a writable workspace to import an accession, HTTPS download, or inline coord
 
 The workbench keeps private recovery checkpoints in the local DSH cache. Reopening a card validates the source and dependencies. CIF and mmCIF files can start with comment lines, including the terms-of-use header in AlphaFold 3 output. Switch back to the original conversation to restore its saved scene. If a dependency is missing, changed, or has an unsupported format, the recovery message identifies the problem. The agent can read it with `molecular_workbench` → `status`. Save a structure project for long-term, portable recovery. Public density and annotations require their associated sources. Video encoding and performance depend on the browser and local hardware.
 
+## v0.2.8 on DSH v0.4.0-rc.1
+
+- Fixes `Cannot read properties of undefined (reading 'filter')` when previewing a structure from the file tree or import list. Each preview checks the session's access and file version with DSH. Reopening an unchanged file reuses its preview. A changed version opens a new preview. The adapter retains the older DSH 0.2.2-rc.5 and 0.3 interfaces.
+- Imports and starter PNGs use absolute DSH file resource addresses. **Copy path** still gives you a workspace-relative path. Web requests preserve the deployment's path prefix.
+- The viewer uses a workspace local to the DSH Host. Direct rendering from a remote execution host is currently unsupported. Switch to a local workspace and import a copy there.
+
 ## Install
 
-Plugin **v0.2.7** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
+Plugin **v0.2.8** requires **DSH v0.2.2-rc.5 or later**. The workbench uses DSH's shared connection for commands, viewer resources, and structure uploads in both Desktop and Web. The embedded renderer runs in a sandboxed frame.
 
-Replace `/path/to/` in the commands below with the directory containing the v0.2.7 installation archive. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing.
+Replace `/path/to/` in the commands below with the archive directory. For Desktop, open the updated DSH application once to initialize its profile, then fully quit it before installing or upgrading. Keep the archive in a stable location.
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.7.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.8.tgz
 ```
 
 Restart Desktop after installation. For the Web interface, install into its own profile.
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.7.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.8.tgz
 ```
 
-To check the installation, open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Leave the card open for 90 seconds and repeat the command without dragging the structure. Move it to the sidebar with **Open in sidebar**, select **Return to chat**, and repeat the command. To check recovery, change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation. In a writable workspace, **Import** can verify local file uploads.
+### Verify the installation
+
+1. Click a local `.pdb` file in the workspace tree. Check that the model appears in the sidebar and reaches **Ready**. Reload the preview, then edit the file and reload again to check that the model updates.
+2. In a writable workspace, use **Import** and then **Preview**. Run `gfp-publication-image` and choose **View image** to check that the exported PNG opens.
+3. Open `gfp-1ema`, wait for `viewerReady: true`, then run `structure.list_structures` in the same workbench. Leave the card open for 90 seconds and repeat the command without dragging the structure. Select **Open in sidebar**, then **Return to chat**, and repeat the command.
+4. Change the representation of an AlphaFold CIF, switch conversations, and return to the original card to check the saved representation.
 
 ## Development and licensing
 
-Run `npm ci`, `npm run check`, and `npm run build` to build the Host and browser bundles. Run `npm test` for interaction, import, renderer and scene recovery regression tests. The Mol* runtime is pinned under [vendor/structure-viewer](vendor/structure-viewer/SOURCE.md), with its accompanying MIT license and third-party notices. The [supplemental notices](vendor/structure-viewer/licenses/README.md) include instructions for obtaining the Mediabunny 1.44.2 source code and the full react-remove-scroll-bar MIT notice.
+Run `npm ci`, `npm run check`, and `npm run build` to build the Host and browser bundles. Run `npm test` for preview authorization, interaction, import, renderer and scene recovery regression tests. Create a `dist` directory at the project root and run `npm pack --pack-destination dist` to build the installation archive.
+
+The Mol* runtime is pinned under [vendor/structure-viewer](vendor/structure-viewer/SOURCE.md), with its accompanying MIT license and third-party notices. The [supplemental notices](vendor/structure-viewer/licenses/README.md) include instructions for obtaining the Mediabunny 1.44.2 source code and the full react-remove-scroll-bar MIT notice.

@@ -83,7 +83,7 @@ function StarterProgress({ starter, onPreview }) {
       </summary>
       <ul>{starter.results.map((result, i) => <li key={i}>{result.summary}</li>)}</ul>
     </details>
-    {metrics.image && onPreview && <button type="button" className="mv-btn mv-open" onClick={() => onPreview(metrics.image)}>
+    {metrics.image && onPreview && <button type="button" className="mv-btn mv-open" onClick={() => onPreview(metrics)}>
       {t('查看图片', 'View image')}<Icon name="arrow" size={14} />
     </button>}
   </div>
@@ -290,9 +290,9 @@ export function WorkbenchTools({ sessionId, viewerId, data, live, nativePreview,
     setNotice(null)
     setPanel(next)
   }
-  async function previewImage(path) {
+  async function previewImage({ image, imageAddress }) {
     try {
-      await openResource(previewAddress(sessionId, path))
+      await openResource(imageAddress ?? previewAddress(sessionId, image))
     } catch (error) {
       setNotice({ text: error.message, error: true })
     }

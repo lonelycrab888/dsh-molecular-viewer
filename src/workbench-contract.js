@@ -1,6 +1,9 @@
 export const PLUGIN_ID = 'dsh-molecular-viewer'
 export const WORKBENCH_TOOL = 'molecular_workbench'
 export const WORKBENCH_ROUTE = '/api/dsh-molecular-viewer/workbench'
+// The DSH host registers an absolute route. Browser requests use the document
+// base so Web deployments under a path prefix reach that same route.
+export const WORKBENCH_URL = WORKBENCH_ROUTE.slice(1)
 export const WORKBENCH_TAB = 'dsh-molecular-workbench'
 export const WORKBENCH_PREVIEW = 'dsh-molecular-viewer/molstar'
 export const MAX_STRUCTURE_BYTES = 40 * 1024 * 1024
@@ -27,5 +30,5 @@ export function canReloadScene(state) {
 
 export function workbenchResourceUrl(action, sessionId, viewerId) {
   const query = new URLSearchParams({ action, sessionId, viewerId })
-  return `${WORKBENCH_ROUTE}/resource?${query}`
+  return `${WORKBENCH_URL}/resource?${query}`
 }

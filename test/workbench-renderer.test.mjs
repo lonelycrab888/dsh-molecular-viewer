@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { WorkbenchRenderers } from '../src/workbench-renderers.js'
 import { registerWorkbench } from '../src/workbench.js'
 import { canReloadScene, WORKBENCH_ROUTE } from '../src/workbench-contract.js'
+import { previewAddress } from '../src/viewer-interaction.js'
 
 // These tests use isolated workspaces and need no external logging.
 const previousLogging = process.env.ROSALIND_SENTRY_ENABLED
@@ -18,8 +19,8 @@ test.after(() => {
 
 // Exercise the registered tool, HTTP handlers, and bundled MCP server. The test
 // supplies only the DSH services and the renderer side of the command protocol.
-async function createHost(t, { localFile = false, mode = 'read-only' } = {}) {
-  const workspace = await mkdtemp(join(tmpdir(), 'molecular-workbench-'))
+async function createHost(t, { localFile = false, mode = 'read-only', workspaceFiles } = {}) {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'molecular-workbench-')))
   const originalHome = process.env.DSH_HOME
   process.env.DSH_HOME = workspace
   const agent = { id: randomUUID(), session: {} }
@@ -31,6 +32,7 @@ async function createHost(t, { localFile = false, mode = 'read-only' } = {}) {
     registerWorkbench({
       tools: { register(value) { tool = value } },
       workingDirectory: { ensure: () => workspace },
+      workspaceFiles,
       sandboxPolicy: { resolve: () => ({ mode }) },
       agents: { get: () => agent },
       effect: cb => cleanup.push(cb()),
@@ -140,7 +142,7 @@ async function createHost(t, { localFile = false, mode = 'read-only' } = {}) {
     await rm(join(engineDirectory, file.uri.split('/').at(-1) + '.json'))
     startHost()
   }
-  return { execute, viewerId, api, status, attach, mount, presentationToken, startHost, stopHost, checkCommand,
+  return { execute, viewerId, api, status, attach, mount, presentationToken, startHost, stopHost, checkCommand, owner: agent.id,
     resource, setup, expireResource, openIntentId, workspace, upload, directory, allowWrite: () => { mode = 'workspace-write' } }
 }
 
@@ -206,16 +208,62 @@ test('a legacy saved scene is never replaced when write access becomes available
 })
 
 test('import failures leave a later valid structure available under a workspace-relative path', async t => {
-  const { workspace, upload } = await createHost(t, { mode: 'workspace-write', localFile: true })
+  const { workspace, upload, owner } = await createHost(t, { mode: 'workspace-write', localFile: true })
   assert.equal((await upload('unsupported.txt', 'ATOMS')).status, 400)
   assert.equal((await upload('empty.pdb', '')).status, 400)
   const bytes = await readFile(join(workspace, '1EMA.pdb'))
   const uploaded = await upload('green test.PDB', bytes)
   assert.equal(uploaded.status, 200)
-  const { source } = await uploaded.json()
+  const { source, address } = await uploaded.json()
+  assert.equal(address, previewAddress(owner, source, workspace))
   assert.match(source.replaceAll('\\', '/'), /^\.dsh-molecular-sources\/source-[A-Za-z0-9]+\/green_test\.PDB$/)
   assert.deepEqual(await readFile(join(workspace, source)), bytes)
   assert.equal((await readdir(join(workspace, '.dsh-molecular-sources'))).length, 1)
+})
+
+test('DSH 0.4 authorizes each file preview, shares concurrent opens and refreshes changed files', async t => {
+  let version = 'original'
+  const scopes = []
+  const files = {
+    scopeOf(sessionId, signal) {
+      const scope = { sessionId, roots: [{ host: { kind: 'local' }, rootDir: workspace }] }
+      scopes.push({ scope, signal })
+      return scope
+    },
+    stat(scope, location, signal) {
+      const lookup = scopes.find(entry => entry.scope === scope)
+      assert.ok(lookup, 'must pass the DSH-provided scope through unchanged')
+      assert.equal(lookup.signal, signal)
+      assert.equal(scope.sessionId, owner)
+      assert.deepEqual(location, { path: join(workspace, source) })
+      return { version, absolutePath: location.path }
+    },
+  }
+  const { api, workspace, owner, viewerId, execute, stopHost, startHost } = await createHost(t, {
+    localFile: true, workspaceFiles: files,
+  })
+  const source = '结构 #1% 测试.pdb'
+  await copyFile(join(workspace, '1EMA.pdb'), join(workspace, source))
+  const preview = () => api('preview', { address: previewAddress(owner, source, workspace) })
+  const [first, second] = await Promise.all([preview(), preview()])
+  assert.equal(first.error, undefined)
+  assert.equal(first.scene.title, source)
+  assert.equal(first.scene.placement, 'sidebar')
+  assert.equal(first.version, version)
+  assert.notEqual(first.scene.id, viewerId)
+  assert.deepEqual(second, first)
+  assert.equal(scopes.length, 2)
+  await stopHost()
+  startHost()
+  assert.deepEqual(await preview(), first)
+  version = 'subsequent'
+  await copyFile(new URL('../vendor/structure-viewer/examples/1YCR.pdb', import.meta.url), join(workspace, source))
+  const changed = await preview()
+  assert.equal(changed.version, version)
+  assert.notEqual(changed.scene.id, first.scene.id)
+  assert.equal((await execute({ action: 'viewers' })).data.viewers.length, 3)
+  files.scopeOf = () => undefined
+  assert.match((await preview()).error, /owning DSH conversation/)
 })
 
 test('an expired bundled example is reverified once on upgrade without changing the workbench ID', async t => {

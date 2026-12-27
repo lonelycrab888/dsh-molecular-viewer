@@ -1,7 +1,16 @@
-import { WORKBENCH_ROUTE } from './workbench-contract.js'
+import { WORKBENCH_URL } from './workbench-contract.js'
 import { t } from './viewer-ui.jsx'
 
 export function responseError(data, status) {
+  if (data.code === 'workspace_unavailable') {
+    return new Error(t('请打开文件所属的对话，确认当前本地工作区仍有访问权限。', 'Open the owning conversation and check its local workspace access.'))
+  }
+  if (data.code === 'outside_workspace') {
+    return new Error(t('文件位于当前工作区之外。请使用“导入结构”，或切换到文件所在的工作区。', 'Import the structure or switch to the workspace containing it.'))
+  }
+  if (data.code === 'remote_workspace') {
+    return new Error(t('分子查看器仅支持本地工作区。请切换到本地工作区并导入结构文件。', 'Switch to a local DSH workspace and import the structure there.'))
+  }
   if (data.code === 'workspace_read_only') {
     return new Error(t('当前会话为只读，请在可写工作区中重试。', 'This session is read-only. Try again in a writable workspace.'))
   }
@@ -23,7 +32,7 @@ export async function request(path, options = {}) {
 }
 
 export function workbenchApi(sessionId, viewerId, action, params, signal) {
-  return request(`${WORKBENCH_ROUTE}/api`, {
+  return request(`${WORKBENCH_URL}/api`, {
     method: 'POST', body: { action, sessionId, viewerId, ...params }, signal,
   })
 }

@@ -3,13 +3,14 @@ import { readFileSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { downloadStructureBytes, MAX_STRUCTURE_BYTES } from './download.js'
 import { connectWorkbench } from './workbench-engine.js'
 import { WorkbenchRenderers } from './workbench-renderers.js'
 import { guideTopics, workbenchGuidance, workbenchGuide } from './workbench-guidance.js'
 import { bundledGfp, prepareStarter, runStarter, starterHighlights, starters } from './starter-examples.js'
-import { selectionLabel } from './viewer-interaction.js'
+import { previewAddress, selectionLabel } from './viewer-interaction.js'
+import { localWorkspaceRoot, resolvePreviewFile, sourcePath } from './workspace-preview.js'
 import { PLUGIN_ID, STRUCTURE_EXTENSIONS, WORKBENCH_ROUTE, WORKBENCH_TOOL, workbenchId } from './workbench-contract.js'
 
 const workbenchActions = new Set(['open', 'viewers', 'status', 'wait', 'context', 'operations', 'help', 'run', 'examples', 'guide'])
@@ -34,20 +35,6 @@ const CSP = [
 
 function profileDirectory() {
   return resolve(process.env.DSH_HOME || join(homedir(), '.dsh'), 'cache', 'dsh-molecular-workbench')
-}
-
-function containsPath(root, absolutePath) {
-  const portion = relative(root, absolutePath)
-  return portion !== '..' && !portion.startsWith(`..${sep}`) && !isAbsolute(portion)
-}
-
-async function sourcePath(root, address) {
-  const file = await realpath(resolve(root, address))
-  if (!containsPath(root, file)) {
-    throw Object.assign(new Error('This structure is outside the current DSH workspace. Use Import structures beside the DSH composer, or open its containing directory as a DSH workspace and retry.'), { code: 'outside_workspace' })
-  }
-  if (!(await stat(file)).isFile()) throw new Error('Choose a regular structure file.')
-  return file
 }
 
 function importSource(input) {
@@ -343,7 +330,7 @@ export function registerWorkbench(ctx, turns) {
   const latest = new Map()
 
   async function resolveRoot(agent, signal) {
-    return realpath(await ctx.workingDirectory.ensure(agent, signal))
+    return localWorkspaceRoot(ctx.workingDirectory, agent, signal)
   }
 
   function engineFor(directory, root) {
@@ -876,24 +863,17 @@ export function registerWorkbench(ctx, turns) {
   }
 
   async function openPreview(input, signal) {
-    const agent = typeof input.sessionId === 'string' && ctx.agents.get(input.sessionId)
-    if (!agent || typeof input.address !== 'string') throw new Error('Open the file from a DSH conversation.')
-    const address = new URL(input.address)
-    const prefix = `/session/${encodeURIComponent(agent.id)}/`
-    if (address.protocol !== 'dsh-resource:' || address.hostname !== 'file' || !address.pathname.startsWith(prefix)) {
-      throw new Error('This file address does not belong to the current DSH conversation.')
-    }
-    const source = address.pathname.slice(prefix.length).split('/').map(decodeURIComponent).join('/')
-    const root = await resolveRoot(agent, signal)
-    const path = await sourcePath(root, source)
-    const identity = `${agent.id}\0${path}`
+    const { sessionId } = input
+    const { root, path, version } = await resolvePreviewFile(ctx, input, signal)
+    const previewKey = `${path}\0${version}`
+    // Share only the engine open. Every tab needs its own authorization and
+    // version check, even while a previous revision is still opening.
+    const identity = JSON.stringify([sessionId, root, previewKey])
     let pending = previewOpens.get(identity)
     if (!pending) {
       pending = (async () => {
-        const { version } = await ctx.workspaceFiles.stat({ sessionId: agent.id, workspaceRoot: root }, path, signal)
-        const previewAddress = `${path}\0${version}`
-        const previous = (await listRecords(agent.id, root)).find(item => item.record.previewAddress === previewAddress)
-        const record = previous?.record ?? await openWorkbench(agent.id, root, { path, placement: 'sidebar' }, undefined, previewAddress)
+        const previous = (await listRecords(sessionId, root)).find(item => item.record.previewAddress === previewKey)
+        const record = previous?.record ?? await openWorkbench(sessionId, root, { path, placement: 'sidebar' }, undefined, previewKey)
         if (previous) await activate(record)
         return { scene: scene(record), version }
       })()
@@ -914,7 +894,7 @@ export function registerWorkbench(ctx, turns) {
       } catch (error) {
         return {
           ok: false, action, summary: errorText(error),
-          ...(error.code === 'outside_workspace' ? { data: { code: error.code } } : {}),
+          ...(['outside_workspace', 'remote_workspace'].includes(error.code) ? { data: { code: error.code } } : {}),
         }
       }
     },
@@ -1001,7 +981,8 @@ export function registerWorkbench(ctx, turns) {
           }
           if (size === 0) return json({ error: 'The structure file is empty.' }, 400)
           const { file } = await stageStructure(root, name, Buffer.concat(chunks, size), request.signal)
-          return json({ source: relative(root, file) })
+          const source = relative(root, file)
+          return json({ source, address: previewAddress(agent.id, source, root) })
         }
         return upload().catch(error => json({ error: errorText(error), code: error.code }, 400))
       },
@@ -1043,6 +1024,11 @@ export function registerWorkbench(ctx, turns) {
               phase: 'complete', metrics: starterHighlights(starter.results),
               results: starter.results.map(({ tool, summary }) => ({ tool, summary })),
             } : starter
+            const metrics = publicStarter?.metrics
+            if (metrics?.image) {
+              const image = relative(record.root, resolve(record.root, metrics.image))
+              metrics.imageAddress = previewAddress(sessionId, image, record.root)
+            }
             const { viewerReady, mountState, renderState, surfaceState } = state
             return json({ hostId: hostInstanceId, state, viewerReady, mountState, renderState, surfaceState,
               temporary: record.args.exampleId === 'gfp-1ema', starter: publicStarter })

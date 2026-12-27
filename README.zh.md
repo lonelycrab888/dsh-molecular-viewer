@@ -56,27 +56,38 @@
 
 正常编辑时，工作台会保存本地恢复状态。再次打开原卡片时会检查源文件和依赖是否仍然有效。CIF 和 mmCIF 文件可以包含前导注释，包括 AlphaFold 3 输出的使用条款。切回原对话后，工作台会恢复已保存的场景。恢复提示会区分依赖缺失、内容变化和格式不支持，智能体可用 `molecular_workbench` 的 `status` 查看原因。需要长期保存或移交场景时可显式保存结构项目。视频编码和较大的结构取决于浏览器与本机硬件。
 
+## v0.2.8 与 DSH v0.4.0-rc.1
+
+- 修复从文件树或导入列表预览结构时出现的 `Cannot read properties of undefined (reading 'filter')`。每次预览都向 DSH 查询会话权限和文件版本。文件未变化时复用预览，版本变化后重新打开。保留 DSH 0.2.2-rc.5 和 0.3 的旧接口适配。
+- 导入结构和入门示例导出的 PNG 使用 DSH 的绝对文件资源地址。**复制路径** 仍返回工作区相对路径。Web 部署在子目录时，插件请求会保留路径前缀。
+- 查看器使用 DSH 宿主的本地工作区。远程执行主机上的文件暂不支持直接渲染。请切换到本地工作区后导入副本。
+
 ## 安装
 
-插件 **v0.2.7** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
+插件 **v0.2.8** 要求 **DSH v0.2.2-rc.5 或更高版本**。Desktop 和 Web 的工作台命令、渲染资源加载和结构文件上传均使用 DSH 的共享连接，内嵌渲染器在沙箱框架中运行。
 
-将以下命令中的 `/path/to/` 替换为 v0.2.7 安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装。
+将以下命令中的 `/path/to/` 替换为安装包所在的目录。使用 Desktop 时，先启动新版 DSH 一次完成配置初始化，再完全退出应用后安装或升级。请将本地安装包保留在固定位置。
 
 ```sh
-dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.7.tgz
+dsh plugin --profile desktop add /path/to/dsh-molecular-viewer-0.2.8.tgz
 ```
 
 安装后重新启动 Desktop。Web 界面使用独立配置，可运行以下命令。
 
 ```sh
-dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.7.tgz
+dsh plugin --profile web add /path/to/dsh-molecular-viewer-0.2.8.tgz
 ```
 
-安装后可打开 `gfp-1ema`，等到 `viewerReady: true` 后在同一工作台执行 `structure.list_structures`。让卡片保持展开，静置 90 秒后再次执行，确认无需拖动即可列出 1EMA。点击 **在侧栏打开** 移到侧栏，再用 **返回对话** 返回并重新执行该命令。验证恢复时，可先更改一个 AlphaFold CIF 的显示样式，切到另一对话，再返回原卡片检查样式是否保留。在可写工作区中，可用 **导入结构** 验证本地文件上传。
+### 安装后验证
+
+1. 从本地工作区文件树点击 `.pdb` 文件，确认侧栏显示三维模型并变为 **就绪**。刷新预览，再修改结构文件并重新加载，检查模型是否更新。
+2. 在可写工作区用 **导入结构** 上传文件，点 **预览** 验证渲染。运行 `gfp-publication-image`，用 **查看图片** 打开导出的 PNG。
+3. 打开 `gfp-1ema`，等到 `viewerReady: true` 后在同一工作台执行 `structure.list_structures`。保持卡片展开，静置 90 秒后再次执行，确认无需拖动即可列出 1EMA。点击 **在侧栏打开**，再用 **返回对话** 返回并重新执行该命令。
+4. 更改一个 AlphaFold CIF 的显示样式，切换对话，再返回原卡片检查样式是否保留。
 
 ## 开发与许可证
 
-依次执行 `npm ci`、`npm run check` 和 `npm run build` 构建宿主与客户端。执行 `npm test` 可运行交互逻辑、文件导入、渲染器和场景恢复的回归测试。
+依次执行 `npm ci`、`npm run check` 和 `npm run build` 构建宿主与客户端。执行 `npm test` 可运行文件预览与授权、交互逻辑、文件导入、渲染器和场景恢复的回归测试。在项目根目录创建 `dist` 目录后，运行 `npm pack --pack-destination dist` 生成安装包。
 
 OpenAI 提供的运行时遵循随包附带的 [MIT 许可证](vendor/structure-viewer/LICENSE)。
 [补充许可声明](vendor/structure-viewer/licenses/README.md) 提供 Mediabunny 1.44.2 的源码获取方式和 react-remove-scroll-bar 的完整 MIT 声明。

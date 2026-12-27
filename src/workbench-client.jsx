@@ -1,6 +1,6 @@
 import React from 'react'
 import {
-  BINARY_STRUCTURE_EXTENSIONS, STRUCTURE_EXTENSIONS, WORKBENCH_PREVIEW, WORKBENCH_ROUTE, WORKBENCH_TAB,
+  BINARY_STRUCTURE_EXTENSIONS, STRUCTURE_EXTENSIONS, WORKBENCH_PREVIEW, WORKBENCH_URL, WORKBENCH_TAB,
   canReloadScene, workbenchId, workbenchResourceUrl,
 } from './workbench-contract.js'
 import { request, workbenchApi } from './workbench-request.js'
@@ -411,7 +411,7 @@ function FullWorkbench({ frameUrl, sessionId, viewerId, data, layout, title, mov
     // Closing a tab can skip React cleanup. A backgrounded tab, on the
     // other hand, still owns a usable renderer and must keep its attachment.
     const detach = () => {
-      void request(`${WORKBENCH_ROUTE}/api`, {
+      void request(`${WORKBENCH_URL}/api`, {
         method: 'POST', keepalive: true, body: { action: 'detach-renderer', sessionId, viewerId, token },
       }).catch(() => {})
     }
@@ -699,7 +699,7 @@ function SidebarWorkbench({ sessionId, useTabInfo, openResource, closeResource }
 function NativePreview({ sessionId, resourceAddress, content }) {
   const supported = content.kind === 'renderer'
   const body = JSON.stringify({ action: 'preview', sessionId, address: resourceAddress })
-  const state = useWorkbenchData(supported ? `${WORKBENCH_ROUTE}/api` : null, body, content.revision)
+  const state = useWorkbenchData(supported ? `${WORKBENCH_URL}/api` : null, body, content.revision)
   useEffect(() => {
     if (!supported) return
     if (state?.data) content.loaded(state.data.version)

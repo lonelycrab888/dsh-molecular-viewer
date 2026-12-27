@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { STRUCTURE_EXTENSIONS, WORKBENCH_ROUTE } from './workbench-contract.js'
+import { STRUCTURE_EXTENSIONS, WORKBENCH_URL } from './workbench-contract.js'
 import { previewAddress, validateStructureFile } from './viewer-interaction.js'
 import { responseError } from './workbench-request.js'
 import { Feedback, Icon, IconButton, t } from './viewer-ui.jsx'
@@ -49,13 +49,13 @@ function usePlacement(anchor, list, open) {
 
 async function upload(sessionId, file, signal) {
   const query = new URLSearchParams({ sessionId, name: file.name })
-  const response = await fetch(`${WORKBENCH_ROUTE}/import?${query}`, {
+  const response = await fetch(`${WORKBENCH_URL}/import?${query}`, {
     method: 'POST', credentials: 'same-origin', signal,
     headers: { 'content-type': 'application/octet-stream' }, body: file,
   })
   const result = await response.json()
   if (!response.ok || !result.source) throw responseError(result, response.status)
-  return result.source
+  return result
 }
 
 function ImportPicker({ sessionId, openResource }) {
@@ -109,8 +109,8 @@ function ImportPicker({ sessionId, openResource }) {
         setBatch({ index: i + 1, total: selected.length })
         if (item.error) continue
         try {
-          const source = await upload(sessionId, file, abort.signal)
-          if (!abort.signal.aborted) update(item.id, { source })
+          const { source, address } = await upload(sessionId, file, abort.signal)
+          if (!abort.signal.aborted) update(item.id, { source, address })
         } catch (err) {
           if (!abort.signal.aborted) update(item.id, { error: err.message })
         }
@@ -129,10 +129,10 @@ function ImportPicker({ sessionId, openResource }) {
       setManual(text)
     }
   }
-  async function preview(source) {
+  async function preview({ source, address }) {
     clearFeedback()
     try {
-      await openResource(previewAddress(sessionId, source))
+      await openResource(address ?? previewAddress(sessionId, source))
       list.current?.hidePopover()
     } catch (err) {
       setError(err.message)
@@ -197,7 +197,7 @@ function ImportPicker({ sessionId, openResource }) {
         {entry.source && <>
           <IconButton icon={copied === entry.id ? 'check' : 'copy'} label={t('复制路径', 'Copy path') + ' · ' + entry.name}
             onClick={() => copy(entry.source, entry.id)} />
-          {openResource && <button className="mv-btn mv-open" type="button" title={entry.name} onClick={() => preview(entry.source)}>
+          {openResource && <button className="mv-btn mv-open" type="button" title={entry.name} onClick={() => preview(entry)}>
             {t('预览', 'Preview')}<Icon name="arrow" size={14} />
           </button>}
         </>}

@@ -7,12 +7,16 @@ export function validateStructureFile(file) {
   return null
 }
 
-export function previewAddress(sessionId, source) {
+// DSH 0.4 file resources retain the leading slash of an absolute POSIX path
+// after the session ID. Only the host supplies a trusted workspace root.
+export function previewAddress(sessionId, source, root) {
   const parts = source.split(/[\\/]/)
-  if (parts.some(part => !part || part === '.' || part === '..' || part.includes(':'))) {
+  if (parts.some(part => !part || part === '.' || part === '..' || /[:\0]/.test(part))) {
     throw new Error('Invalid workspace path.')
   }
-  return `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${parts.map(encodeURIComponent).join('/')}`
+  if (root) parts.unshift(...root.replace(/[\\/]+$/, '').split(/[\\/]/))
+  const encode = part => encodeURIComponent(part).replaceAll('%3A', ':')
+  return `dsh-resource://file/session/${encode(sessionId)}/${parts.map(encode).join('/')}`
 }
 
 // A selected residue may already exist before the tool opens. Repeating a

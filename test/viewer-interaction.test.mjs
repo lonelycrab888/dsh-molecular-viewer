@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { MAX_STRUCTURE_BYTES, STRUCTURE_EXTENSIONS } from '../src/workbench-contract.js'
+import { MAX_STRUCTURE_BYTES, STRUCTURE_EXTENSIONS, WORKBENCH_ROUTE, WORKBENCH_URL, workbenchResourceUrl } from '../src/workbench-contract.js'
 import { starterHighlights } from '../src/starter-examples.js'
 import { pickResidue, previewAddress, residueName, selectionLabel, validateStructureFile } from '../src/viewer-interaction.js'
 
@@ -39,6 +39,24 @@ test('file preview addresses encode each Windows or POSIX path segment exactly o
   assert.equal(previewAddress('a b', path.replaceAll('/', '\\')), uri)
   for (const invalid of ['.', './a', '../a', '/tmp/a', 'x/../a', 'x//a', 'C:\\folder\\a', '\\\\share\\a', 'file://x/a']) {
     assert.throws(() => previewAddress('id', invalid), /Invalid workspace path/)
+  }
+})
+
+test('host-generated file resources use absolute DSH paths while copied sources stay relative', () => {
+  const prefix = 'dsh-resource://file/session/a:b/'
+  assert.equal(previewAddress('a:b', '结构 #1%.pdb', '/data/test? c/'),
+    prefix + '/data/test%3F%20c/%E7%BB%93%E6%9E%84%20%231%25.pdb')
+  assert.equal(previewAddress('a:b', 'dir\\A.pdb', 'D:\\models\\'), prefix + 'D:/models/dir/A.pdb')
+  assert.equal(previewAddress('a:b', 'dir/A.pdb', '\\\\server\\share'), prefix + '//server/share/dir/A.pdb')
+  assert.equal(previewAddress('a:b', 'gfp.png', '/'), prefix + '/gfp.png')
+  assert.throws(() => previewAddress('a:b', '../test.pdb', '/data'), /Invalid workspace path/)
+})
+
+test('workbench requests keep a Web deployment prefix and resolve from Desktop', () => {
+  for (const base of ['https://example.org/dsh/', 'https://example.org/', 'dsh-app://app/']) {
+    const resource = new URL(workbenchResourceUrl('frame', 's#1', 'id'), base)
+    assert.equal(resource.href, base + WORKBENCH_ROUTE.slice(1) + '/resource?action=frame&sessionId=s%231&viewerId=id')
+    assert.equal(new URL(WORKBENCH_URL + '/api', base).href, base + WORKBENCH_ROUTE.slice(1) + '/api')
   }
 })
 
